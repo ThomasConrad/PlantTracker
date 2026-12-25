@@ -27,6 +27,8 @@ pub enum AppError {
     Internal { message: String },
     #[error("External service error: {message}")]
     External { message: String },
+    #[error("Service unavailable: {message}")]
+    Unavailable { message: String },
     #[error("Configuration error: {message}")]
     Configuration { message: String },
     #[error("IO error: {0}")]
@@ -119,6 +121,12 @@ impl IntoResponse for AppError {
                     None,
                 )
             }
+            Self::Unavailable { message } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                message.as_str(),
+                None,
+            ),
             Self::Configuration { message } => {
                 tracing::error!("Configuration error: {}", message);
                 (

@@ -21,13 +21,13 @@ COPY frontend/ ./frontend/
 RUN npm run --workspace=frontend build
 
 # ─── Stage 2: Build backend ───────────────────────────────────────────────────
-FROM rust:1.87-bookworm AS backend-builder
+FROM rust:1.89-bookworm AS backend-builder
 
 WORKDIR /app/backend
 
 # Install system deps for SQLx (SQLite)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev \
+    pkg-config libssl-dev nasm \
     && rm -rf /var/lib/apt/lists/*
 
 ENV SQLX_OFFLINE=true

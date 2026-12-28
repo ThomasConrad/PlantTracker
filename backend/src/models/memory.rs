@@ -180,8 +180,8 @@ pub struct HealthHearts {
     pub hearts: f64,
     pub score: f64,
     pub scored_at: Option<DateTime<Utc>>,
-    /// AI-generated explanation of health status
-    pub reasoning: Option<String>,
+    /// Documented explanation of the evidence and calculation behind this score
+    pub reasoning: String,
 }
 
 impl PlantHealthScore {
@@ -189,11 +189,42 @@ impl PlantHealthScore {
         // Map 0.0–1.0 to 0–5 hearts, rounded to nearest 0.5
         let raw = self.score * 5.0;
         let hearts = (raw * 2.0).round() / 2.0;
+        let reasoning = self.reasoning.clone().unwrap_or_else(|| {
+            let mut documented_components = Vec::new();
+            if let Some(care_adherence) = self.care_adherence {
+                documented_components.push(format!(
+                    "care adherence {:.0}%",
+                    care_adherence * 100.0
+                ));
+            }
+            if let Some(coach_sentiment) = self.coach_sentiment {
+                documented_components.push(format!(
+                    "visual assessment component {:.0}%",
+                    coach_sentiment * 100.0
+                ));
+            }
+            if let Some(overdue_penalty) = self.overdue_penalty {
+                documented_components.push(format!("overdue penalty {:.0}%", overdue_penalty * 100.0));
+            }
+
+            if documented_components.is_empty() {
+                format!(
+                    "Legacy health score: {:.1}/5. Its detailed assessment reasons were not documented; run a new assessment to establish a transparent evidence-based score.",
+                    hearts
+                )
+            } else {
+                format!(
+                    "Legacy health score: {:.1}/5 based on documented components ({}). Detailed assessment reasons were not recorded; run a new assessment for full transparency.",
+                    hearts,
+                    documented_components.join(", ")
+                )
+            }
+        });
         HealthHearts {
             hearts,
             score: self.score,
             scored_at: Some(self.scored_at),
-            reasoning: self.reasoning.clone(),
+            reasoning,
         }
     }
 }

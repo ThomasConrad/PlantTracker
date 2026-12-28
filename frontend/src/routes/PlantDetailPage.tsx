@@ -3,27 +3,166 @@ import {
   createEffect,
   createSignal,
   Show,
-  onMount,
   onCleanup,
 } from "solid-js";
 import { A, useParams } from "@solidjs/router";
 import { plantsStore } from "@/stores/plants";
 import { LoadingSpinner } from "@/components/ui/LoadingSpinner";
 import { Button } from "@/components/ui/Button";
+import { BottomSheet } from "@/components/ui/BottomSheet";
 import { ActivityLog } from "@/components/plants/ActivityLog";
 import { PhotoGallery } from "@/components/plants/PhotoGallery";
 import { PlantHistoryTimeline } from "@/components/plants/PlantHistoryTimeline";
 import { PlantMemories } from "@/components/plants/PlantMemories";
 import { PlantAttributes } from "@/components/plants/PlantAttributes";
+import { PlantHearts } from "@/components/plants/PlantHearts";
 import { calculateDaysUntil, formatDate, isOverdue } from "@/utils/date";
-import {
-  makeTransformScheduler,
-  VelocityTracker,
-  translateY,
-  SNAP_TRANSITION,
-  FLING_THRESHOLD,
-  detectDirection,
-} from "@/utils/touch";
+import { createMediaQuery } from "@/utils/mediaQuery";
+import { coachApi, type PendingSuggestion } from "@/api/coach";
+
+/** Pinch-to-zoom gesture handler for the backdrop image.
+ *
+ * iOS Safari ignores `touch-action: none` for pinch gestures in many cases.
+ * To reliably prevent native zoom we must:
+ * 1. Intercept WebKit's proprietary `gesturestart`/`gesturechange` events
+ * 2. Attach a document-level `touchmove` listener (passive:false) that
+ *    prevents default when 2+ touches are within the container
+ * 3. Use capture-phase listeners on the container itself for the transform logic
+ */
+function setupPinchZoom(container: HTMLElement) {
+  let scale = 1;
+  let tx = 0;
+  let ty = 0;
+  let startScale = 1;
+  let startDist = 0;
+  let startMidX = 0;
+  let startMidY = 0;
+  let startTx = 0;
+  let startTy = 0;
+  let isPinching = false;
+
+  const applyTransform = () => {
+    container.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+    container.style.transformOrigin = "center center";
+  };
+
+  const clampTranslate = () => {
+    if (scale <= 1) {
+      tx = 0;
+      ty = 0;
+      return;
+    }
+    const rect = container.getBoundingClientRect();
+    const baseW = rect.width / scale;
+    const baseH = rect.height / scale;
+    const maxX = (baseW * (scale - 1)) / 2;
+    const maxY = (baseH * (scale - 1)) / 2;
+    tx = Math.max(-maxX, Math.min(maxX, tx));
+    ty = Math.max(-maxY, Math.min(maxY, ty));
+  };
+
+  const getDist = (t1: Touch, t2: Touch) =>
+    Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+  // ─── Prevent Safari native gesture zoom ────────────────────────────────────
+  const preventGesture = (e: Event) => {
+    e.preventDefault();
+  };
+
+  // Document-level: block native scroll/zoom when 2 fingers touch inside container
+  const docTouchMove = (e: TouchEvent) => {
+    if (e.touches.length >= 2 && isPinching) {
+      e.preventDefault();
+    }
+  };
+
+  // ─── Touch handlers (capture phase on container) ───────────────────────────
+  const onTouchStart = (e: TouchEvent) => {
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      e.stopPropagation();
+      isPinching = true;
+      startDist = getDist(e.touches[0], e.touches[1]);
+      startScale = scale;
+      startMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      startMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      startTx = tx;
+      startTy = ty;
+    }
+  };
+
+  const onTouchMove = (e: TouchEvent) => {
+    if (e.touches.length === 2 && isPinching) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dist = getDist(e.touches[0], e.touches[1]);
+      scale = Math.max(1, Math.min(5, startScale * (dist / startDist)));
+
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      tx = startTx + (midX - startMidX);
+      ty = startTy + (midY - startMidY);
+      clampTranslate();
+      applyTransform();
+    }
+  };
+
+  const onTouchEnd = () => {
+    if (!isPinching) return;
+    isPinching = false;
+    if (scale <= 1.05) {
+      scale = 1;
+      tx = 0;
+      ty = 0;
+    } else {
+      clampTranslate();
+    }
+    container.style.transition = "transform 0.2s ease";
+    applyTransform();
+    setTimeout(() => {
+      container.style.transition = "";
+    }, 200);
+  };
+
+  // ─── Register all listeners ────────────────────────────────────────────────
+  // Capture-phase on container for the actual pinch logic
+  container.addEventListener("touchstart", onTouchStart, {
+    capture: true,
+    passive: false,
+  });
+  container.addEventListener("touchmove", onTouchMove, {
+    capture: true,
+    passive: false,
+  });
+  container.addEventListener("touchend", onTouchEnd, { capture: true });
+  container.addEventListener("touchcancel", onTouchEnd, { capture: true });
+
+  // WebKit gesture events – these fire INSTEAD of/alongside touch events on Safari
+  // Preventing them stops Safari's native pinch zoom
+  container.addEventListener("gesturestart", preventGesture, {
+    passive: false,
+  });
+  container.addEventListener("gesturechange", preventGesture, {
+    passive: false,
+  });
+  container.addEventListener("gestureend", preventGesture, { passive: false });
+
+  // Document-level touchmove to catch events that bubble past the container
+  document.addEventListener("touchmove", docTouchMove, { passive: false });
+
+  return () => {
+    container.removeEventListener("touchstart", onTouchStart, {
+      capture: true,
+    });
+    container.removeEventListener("touchmove", onTouchMove, { capture: true });
+    container.removeEventListener("touchend", onTouchEnd, { capture: true });
+    container.removeEventListener("touchcancel", onTouchEnd, { capture: true });
+    container.removeEventListener("gesturestart", preventGesture);
+    container.removeEventListener("gesturechange", preventGesture);
+    container.removeEventListener("gestureend", preventGesture);
+    document.removeEventListener("touchmove", docTouchMove);
+  };
+}
 
 export const PlantDetailPage: Component = () => {
   const params = useParams();
@@ -35,206 +174,41 @@ export const PlantDetailPage: Component = () => {
   const [quickActionError, setQuickActionError] = createSignal<string | null>(
     null,
   );
-
-  // Mobile slide-up panel state
-  const [isMobile, setIsMobile] = createSignal(false);
-  const [sheetOpen, setSheetOpen] = createSignal(false);
-  let overlayRef: HTMLDivElement | undefined;
-  let overlayScrollRef: HTMLDivElement | undefined;
-  let headerRef: HTMLDivElement | undefined;
+  const [suggestions, setSuggestions] = createSignal<PendingSuggestion[]>([]);
 
   createEffect(() => {
     if (params.id) {
       plantsStore.loadPlant(params.id);
+      coachApi
+        .getPlantSuggestions(params.id)
+        .then((resp) => {
+          setSuggestions(resp.suggestions);
+        })
+        .catch(() => {});
     }
   });
 
-  // Mobile detection and resize handler
-  let cleanupGestures: (() => void) | undefined;
+  // Matches the `sm` breakpoint where the app shell switches to desktop.
+  // Narrower screens get the touch-driven bottom sheet.
+  const isWide = createMediaQuery("(min-width: 640px)");
 
-  const setupPlantPanelGestures = () => {
-    if (!overlayRef || !overlayScrollRef) return;
-
-    const overlay = overlayRef;
-    const overlayScroll = overlayScrollRef;
-
-    // Snap positions: fullTop = just below header, midTop = showing ~25% of panel
-    const HEADER_HEIGHT = 80; // matches header style height
-    const viewportH = () => window.visualViewport?.height || window.innerHeight;
-    const getFullTop = () => HEADER_HEIGHT;
-    const getMidTop = () => viewportH() * 0.65; // Panel collapsed, showing ~35% of viewport
-
-    const clampOverlayTop = (y: number) =>
-      Math.max(getFullTop(), Math.min(getMidTop(), y));
-
-    const scheduleOverlayY = makeTransformScheduler((y) => {
-      overlay.style.height = Math.max(120, viewportH() - HEADER_HEIGHT) + "px";
-      translateY(overlay, y);
+  createEffect(() => {
+    if (isWide()) return;
+    document.body.classList.add("plant-detail-sheet-active");
+    onCleanup(() => {
+      document.body.classList.remove("plant-detail-sheet-active");
     });
+  });
 
-    function getLiveOverlayTop() {
-      return overlay.getBoundingClientRect().top;
-    }
+  let cleanupPinch: (() => void) | undefined;
 
-    function snapOverlay(velocity: number, currentTop: number) {
-      overlay.style.transition = SNAP_TRANSITION;
-      const midTop = getMidTop();
-      const fullTop = getFullTop();
-      const midPoint = (fullTop + midTop) / 2;
-
-      let snapTo: number;
-      if (velocity < -FLING_THRESHOLD) {
-        snapTo = fullTop;
-      } else if (velocity > FLING_THRESHOLD) {
-        snapTo = midTop;
-      } else {
-        snapTo = currentTop < midPoint ? fullTop : midTop;
-      }
-
-      overlay.style.height = Math.max(120, viewportH() - HEADER_HEIGHT) + "px";
-      translateY(overlay, snapTo);
-      setSheetOpen(snapTo <= fullTop);
-    }
-
-    const overlayVelocity = new VelocityTracker();
-    let dragging = false;
-    let pending = false;
-    let direction: "horizontal" | "vertical" | null = null;
-    let startY = 0;
-    let startX = 0;
-    let startTop = 0;
-    let latestTop = 0;
-
-    const onTouchStart = (e: TouchEvent) => {
-      scheduleOverlayY.cancel();
-      startX = e.touches[0].clientX;
-      startY = e.touches[0].clientY;
-      startTop = getLiveOverlayTop();
-      latestTop = startTop;
-      overlayVelocity.start(startY);
-      dragging = false;
-      pending = true;
-      direction = null;
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (!pending) return;
-      const x = e.touches[0].clientX;
-      const y = e.touches[0].clientY;
-      const dx = x - startX;
-      const dy = y - startY;
-
-      if (!direction) {
-        direction = detectDirection(dx, dy);
-      }
-      if (direction === "horizontal") return;
-      if (direction !== "vertical") return;
-
-      // Allow native scroll inside content when sheet is fully open
-      if (
-        !dragging &&
-        (e.target as HTMLElement)?.closest(".plant-panel-scroll")
-      ) {
-        const scrollEl = overlayScroll;
-        const maxScroll = scrollEl.scrollHeight - scrollEl.clientHeight;
-        const atTop = getLiveOverlayTop() <= getFullTop() + 2;
-        const canScrollUp = scrollEl.scrollTop > 0 && dy > 0;
-        const canScrollDown = scrollEl.scrollTop < maxScroll && dy < 0;
-        if (atTop && maxScroll > 1 && (canScrollUp || canScrollDown)) {
-          startY = y;
-          startTop = getLiveOverlayTop();
-          latestTop = startTop;
-          overlayVelocity.start(y);
-          return;
-        }
-        if (!atTop || dy > 0) scrollEl.scrollTop = 0;
-      }
-
-      if (!dragging) {
-        dragging = true;
-        overlay.style.transition = "none";
-        startY = y;
-        startTop = getLiveOverlayTop();
-        latestTop = startTop;
-        overlayVelocity.start(y);
-      }
-
-      e.preventDefault();
-      overlayVelocity.update(y);
-      latestTop = clampOverlayTop(startTop + (y - startY));
-      scheduleOverlayY(startTop + (y - startY));
-    };
-
-    const onTouchEnd = () => {
-      if (!pending) return;
-      pending = false;
-      if (!dragging) return;
-      dragging = false;
-      scheduleOverlayY.cancel();
-      overlay.style.height = Math.max(120, viewportH() - HEADER_HEIGHT) + "px";
-      translateY(overlay, latestTop);
-      snapOverlay(overlayVelocity.velocity, latestTop);
-    };
-
-    overlay.addEventListener("touchstart", onTouchStart, { passive: true });
-    overlay.addEventListener("touchmove", onTouchMove, { passive: false });
-    overlay.addEventListener("touchend", onTouchEnd);
-    overlay.addEventListener("touchcancel", onTouchEnd);
-
-    // Initial position (collapsed)
-    requestAnimationFrame(() => {
-      const midTop = getMidTop();
-      overlay.style.height = Math.max(120, viewportH() - HEADER_HEIGHT) + "px";
-      translateY(overlay, midTop);
-      requestAnimationFrame(() => {
-        overlay.style.transition = SNAP_TRANSITION;
-      });
-    });
-
-    return () => {
-      overlay.removeEventListener("touchstart", onTouchStart);
-      overlay.removeEventListener("touchmove", onTouchMove);
-      overlay.removeEventListener("touchend", onTouchEnd);
-      overlay.removeEventListener("touchcancel", onTouchEnd);
-    };
+  const attachPinchZoom = (el: HTMLDivElement) => {
+    cleanupPinch?.();
+    cleanupPinch = setupPinchZoom(el);
   };
 
-  onMount(() => {
-    const checkMobile = () => {
-      const isNarrowViewport = window.innerWidth < 768;
-      const hasCoarsePointer = window.matchMedia("(pointer: coarse)").matches;
-      const hasNoHover = window.matchMedia("(hover: none)").matches;
-      const mobile = isNarrowViewport && (hasCoarsePointer || hasNoHover);
-      setIsMobile(mobile);
-    };
-
-    checkMobile();
-    window.addEventListener("resize", checkMobile);
-
-    // Setup gestures after DOM is ready
-    requestAnimationFrame(() => {
-      if (isMobile()) {
-        cleanupGestures = setupPlantPanelGestures();
-      }
-    });
-
-    onCleanup(() => {
-      window.removeEventListener("resize", checkMobile);
-      cleanupGestures?.();
-    });
-  });
-
-  // Re-setup gestures when mobile state changes
-  createEffect(() => {
-    if (isMobile()) {
-      requestAnimationFrame(() => {
-        cleanupGestures?.();
-        cleanupGestures = setupPlantPanelGestures();
-      });
-    } else {
-      cleanupGestures?.();
-      cleanupGestures = undefined;
-    }
+  onCleanup(() => {
+    cleanupPinch?.();
   });
 
   const handleArchiveToggle = async () => {
@@ -383,50 +357,73 @@ export const PlantDetailPage: Component = () => {
             isOverdue(task.lastPerformed ?? null, task.intervalDays!),
         }));
 
-        if (isMobile()) {
-          // Mobile layout with slide-up panel (same pattern as calendar)
-          return (
-            <div class="h-full flex flex-col overflow-hidden relative">
-              {/* Full-screen plant preview background */}
-              <div class="absolute inset-0">
-                <Show
-                  when={plant.previewUrl}
-                  fallback={
-                    <div class="w-full h-full bg-gradient-to-br from-green-400 via-green-500 to-green-600 flex items-center justify-center">
-                      <svg
-                        class="h-24 w-24 text-white/50"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                      >
-                        <path
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          stroke-width={1.5}
-                          d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"
-                        />
-                      </svg>
-                    </div>
-                  }
-                >
-                  <img
-                    src={plant.previewUrl!}
-                    alt={plant.name}
-                    class="w-full h-full object-cover"
-                  />
-                </Show>
-                <div class="absolute inset-0 bg-black/20"></div>
-              </div>
-
-              {/* Fixed header with back button and plant name */}
-              <div
-                ref={headerRef}
-                class="relative z-10 flex items-center justify-between p-4 bg-gradient-to-b from-black/50 to-transparent flex-shrink-0"
-                style={{ height: "80px" }}
+        const renderBackdrop = () => (
+          <div
+            class="plant-detail-backdrop relative h-full w-full overflow-hidden"
+            ref={attachPinchZoom}
+            style={{ "touch-action": "none" }}
+          >
+            <Show
+              when={plant.previewUrl}
+              fallback={
+                <div class="w-full h-full bg-gradient-to-br from-green-400 via-green-500 to-green-600 flex items-center justify-center">
+                  <svg
+                    class="h-24 w-24 text-white/50"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width={1.5}
+                      d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"
+                    />
+                  </svg>
+                </div>
+              }
+            >
+              <img
+                src={plant.previewUrl!}
+                alt={plant.name}
+                class="w-full h-full object-cover"
+              />
+            </Show>
+            <div class="absolute inset-0 bg-black/20 pointer-events-none"></div>
+            <div class="absolute inset-x-0 top-0 z-10 flex items-center justify-between p-4 bg-gradient-to-b from-black/50 to-transparent pointer-events-none">
+              <A
+                href="/plants"
+                class="p-2 rounded-full bg-white/20 backdrop-blur-sm text-white hover:bg-white/30 transition-colors pointer-events-auto"
+                onClick={(event) => event.stopPropagation()}
               >
+                <svg
+                  class="h-6 w-6"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width={2}
+                    d="M15 19l-7-7 7-7"
+                  />
+                </svg>
+              </A>
+              <div class="min-w-0 px-3 text-center">
+                <h1 class="truncate text-xl font-bold text-white drop-shadow-lg">
+                  {plant.name}
+                </h1>
+                <p class="truncate text-sm text-white/80 italic">
+                  {plant.genus}
+                </p>
+              </div>
+              <div class="flex items-center gap-2 pointer-events-auto">
                 <A
-                  href="/plants"
+                  href={`/plants/${plant.id}/coach`}
                   class="p-2 rounded-full bg-white/20 backdrop-blur-sm text-white hover:bg-white/30 transition-colors"
+                  title="Plant Coach"
+                  onClick={(event) => event.stopPropagation()}
                 >
                   <svg
                     class="h-6 w-6"
@@ -438,494 +435,390 @@ export const PlantDetailPage: Component = () => {
                       stroke-linecap="round"
                       stroke-linejoin="round"
                       stroke-width={2}
-                      d="M15 19l-7-7 7-7"
+                      d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"
                     />
                   </svg>
                 </A>
-                <div class="text-center">
-                  <h1 class="text-xl font-bold text-white drop-shadow-lg">
-                    {plant.name}
-                  </h1>
-                  <p class="text-sm text-white/80 italic">{plant.genus}</p>
-                </div>
-                <div class="flex items-center gap-2">
-                  <A
-                    href={`/plants/${plant.id}/coach`}
-                    class="p-2 rounded-full bg-white/20 backdrop-blur-sm text-white hover:bg-white/30 transition-colors"
-                    title="Plant Coach"
-                  >
-                    <svg
-                      class="h-6 w-6"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width={2}
-                        d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"
-                      />
-                    </svg>
-                  </A>
-                  <A
-                    href={`/plants/${plant.id}/edit`}
-                    class="p-2 rounded-full bg-white/20 backdrop-blur-sm text-white hover:bg-white/30 transition-colors"
-                  >
-                    <svg
-                      class="h-6 w-6"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width={2}
-                        d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
-                      />
-                    </svg>
-                  </A>
-                  <button
-                    type="button"
-                    onClick={() => setShowArchiveConfirm(true)}
-                    class="p-2 rounded-full bg-white/20 backdrop-blur-sm text-white hover:bg-white/30 transition-colors"
-                    aria-label={
-                      plant.archivedAt ? "Unarchive plant" : "Archive plant"
-                    }
-                  >
-                    <svg
-                      class="h-6 w-6"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width={2}
-                        d="M5 8h14M7 8V6a1 1 0 011-1h8a1 1 0 011 1v2m-9 4h8m-8 4h8M6 8v10a2 2 0 002 2h8a2 2 0 002-2V8"
-                      />
-                    </svg>
-                  </button>
-                </div>
-              </div>
-
-              {/* Slide-up overlay panel */}
-              <div
-                class="mc-agenda-overlay plant-detail-overlay"
-                ref={overlayRef}
-              >
-                <button
-                  class="mc-agenda-handle"
-                  onClick={() => {
-                    setSheetOpen(!sheetOpen());
-                    if (overlayRef) {
-                      const viewportH =
-                        window.visualViewport?.height || window.innerHeight;
-                      const fullTop = 80;
-                      const midTop = viewportH * 0.65;
-                      overlayRef.style.transition = SNAP_TRANSITION;
-                      overlayRef.style.height =
-                        Math.max(120, viewportH - 80) + "px";
-                      translateY(overlayRef, sheetOpen() ? fullTop : midTop);
-                    }
-                  }}
-                ></button>
-
-                <div
-                  class="plant-panel-scroll"
-                  ref={overlayScrollRef}
-                  style={{
-                    flex: "1",
-                    "overflow-y": "auto",
-                    "overflow-x": "hidden",
-                    "-webkit-overflow-scrolling": "touch",
-                    "overscroll-behavior": "contain",
-                    "min-height": "0",
-                    "padding-bottom": "120px",
-                  }}
+                <A
+                  href={`/plants/${plant.id}/edit`}
+                  class="p-2 rounded-full bg-white/20 backdrop-blur-sm text-white hover:bg-white/30 transition-colors"
+                  onClick={(event) => event.stopPropagation()}
                 >
-                  <div class="space-y-5">
-                    {/* Quick care buttons */}
-                    <div class="sticky top-0 z-40 bg-white border-b border-gray-100 shadow-sm px-4 py-3">
-                      <div
-                        class={`grid gap-3 ${taskStatuses.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}
-                      >
-                        {taskStatuses.map(({ task, overdue }) => (
-                          <QuickCareButton
-                            careTaskId={task.id}
-                            label={`${task.icon || ""} ${task.name} now`.trim()}
-                            overdue={overdue}
-                            size="md"
-                            class="min-h-[44px] w-full"
-                          />
-                        ))}
-                      </div>
-                      <Show when={quickActionError()}>
-                        <p class="text-xs text-red-600 mt-2">
-                          {quickActionError()}
-                        </p>
-                      </Show>
-                    </div>
+                  <svg
+                    class="h-6 w-6"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width={2}
+                      d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
+                    />
+                  </svg>
+                </A>
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setShowArchiveConfirm(true);
+                  }}
+                  class="p-2 rounded-full bg-white/20 backdrop-blur-sm text-white hover:bg-white/30 transition-colors"
+                  aria-label={
+                    plant.archivedAt ? "Unarchive plant" : "Archive plant"
+                  }
+                >
+                  <svg
+                    class="h-6 w-6"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width={2}
+                      d="M5 8h14M7 8V6a1 1 0 011-1h8a1 1 0 011 1v2m-9 4h8m-8 4h8M6 8v10a2 2 0 002 2h8a2 2 0 002-2V8"
+                    />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
 
-                    <div class="px-4 space-y-6">
-                      <section class="bg-white shadow-sm rounded-xl border border-gray-200 overflow-hidden">
-                        <div class="px-4 py-4 border-b border-gray-100 bg-gray-50/60">
-                          <h2 class="text-base font-semibold text-gray-900">
-                            Care Today
-                          </h2>
-                        </div>
-                        <div class="p-4 space-y-3">
-                          {taskStatuses.map(({ task, status }) => (
-                            <div
-                              class={`rounded-xl border p-3 ${status.statusClass}`}
-                            >
-                              <div class="flex items-start justify-between gap-3">
-                                <div class="min-w-0">
-                                  <div class="flex items-center gap-2">
-                                    <span class="text-sm">
-                                      {task.icon || "🌱"}
-                                    </span>
-                                    <p class="text-sm font-semibold">
-                                      {status.title}
-                                    </p>
-                                  </div>
-                                  <p class="text-xs mt-1 opacity-90">
-                                    {status.detail}
-                                  </p>
-                                  <Show when={task.lastPerformed}>
-                                    <p class="text-xs mt-2 opacity-80">
-                                      Last: {formatDate(task.lastPerformed!)}
-                                    </p>
-                                  </Show>
-                                </div>
-                                <span
-                                  class={`inline-flex items-center rounded-full px-2 py-1 text-[11px] font-semibold ${status.badgeClass}`}
-                                >
-                                  {status.badgeLabel}
-                                </span>
-                              </div>
-                            </div>
-                          ))}
-                          <Show when={taskStatuses.length === 0}>
-                            <p class="text-sm text-gray-500">
-                              No care tasks configured.
+        const renderSections = () => (
+          <>
+            {/* Quick care buttons */}
+            <div class="bg-white border-b border-gray-100 shadow-sm px-4 py-3 sm:border sm:rounded-xl">
+              <div
+                class={`grid gap-3 ${taskStatuses.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}
+              >
+                {taskStatuses.map(({ task, overdue }) => (
+                  <QuickCareButton
+                    careTaskId={task.id}
+                    label={`${task.icon || ""} ${task.name} now`.trim()}
+                    overdue={overdue}
+                    size="md"
+                    class="min-h-[44px] w-full"
+                  />
+                ))}
+              </div>
+              <Show when={quickActionError()}>
+                <p class="text-xs text-red-600 mt-2">{quickActionError()}</p>
+              </Show>
+            </div>
+
+            <div class="px-4 space-y-6 sm:px-0">
+              {/* Care Today */}
+              <section class="bg-white shadow-sm rounded-xl border border-gray-200 overflow-hidden">
+                <div class="px-4 py-4 border-b border-gray-100 bg-gray-50/60">
+                  <h2 class="text-base font-semibold text-gray-900">
+                    Care Today
+                  </h2>
+                </div>
+                <div class="p-4 space-y-3">
+                  {taskStatuses.map(({ task, status }) => (
+                    <div class={`rounded-xl border p-3 ${status.statusClass}`}>
+                      <div class="flex items-start justify-between gap-3">
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-2">
+                            <span class="text-sm">
+                              {task.icon || "\uD83C\uDF31"}
+                            </span>
+                            <p class="text-sm font-semibold">{status.title}</p>
+                          </div>
+                          <p class="text-xs mt-1 opacity-90">{status.detail}</p>
+                          <Show when={task.lastPerformed}>
+                            <p class="text-xs mt-2 opacity-80">
+                              Last: {formatDate(task.lastPerformed!)}
                             </p>
                           </Show>
                         </div>
-                      </section>
+                        <span
+                          class={`inline-flex items-center rounded-full px-2 py-1 text-[11px] font-semibold ${status.badgeClass}`}
+                        >
+                          {status.badgeLabel}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                  <Show when={taskStatuses.length === 0}>
+                    <p class="text-sm text-gray-500">
+                      No care tasks configured.
+                    </p>
+                  </Show>
+                </div>
+              </section>
 
-                      <PhotoGallery
-                        plantId={plant.id}
-                        mode="preview"
-                        fullTimelineHref={`/plants/${plant.id}/photos`}
-                      />
+              {/* Photo Gallery */}
+              <PhotoGallery
+                plantId={plant.id}
+                mode="preview"
+                fullTimelineHref={`/plants/${plant.id}/photos`}
+              />
 
-                      <PlantAttributes plantId={plant.id} />
+              {/* Plant Attributes */}
+              <PlantAttributes
+                plantId={plant.id}
+                initialAttributes={plant.attributes}
+              />
 
-                      <PlantMemories plantId={plant.id} />
+              {/* Plant Memories */}
+              <PlantMemories plantId={plant.id} />
 
-                      <details class="bg-white shadow-sm rounded-xl border border-gray-200 overflow-hidden">
-                        <summary class="px-4 py-4 cursor-pointer list-none select-none flex items-center justify-between gap-3 bg-gray-50/60">
-                          <h2 class="text-base font-semibold text-gray-900">
-                            Advanced
-                          </h2>
-                          <span class="text-xs text-gray-500">Expand</span>
-                        </summary>
-                        <div class="p-4 border-t border-gray-100 space-y-4">
-                          <ActivityLog plant={plant} />
-                          <PlantHistoryTimeline plant={plant} />
-                        </div>
-                      </details>
+              {/* Coach Suggestions */}
+              <Show when={suggestions().length > 0}>
+                <section class="bg-white shadow-sm rounded-xl border border-gray-200 overflow-hidden">
+                  <div class="px-4 py-4 border-b border-gray-100 bg-gray-50/60">
+                    <div class="flex items-center gap-2">
+                      <span class="text-amber-500 text-sm">
+                        {"\uD83D\uDCA1"}
+                      </span>
+                      <h2 class="text-base font-semibold text-gray-900">
+                        Coach Suggestions
+                      </h2>
                     </div>
                   </div>
-                </div>
-              </div>
-
-              <Show when={showArchiveConfirm()}>
-                <div class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-                  <div class="bg-white rounded-2xl max-w-md w-full shadow-2xl ring-1 ring-gray-200">
-                    <div class="px-6 py-5 border-b border-gray-100">
-                      <h3 class="text-lg font-semibold text-gray-900">
-                        {plant.archivedAt ? "Unarchive Plant" : "Archive Plant"}
-                      </h3>
-                      <p class="text-sm text-gray-500">
-                        {plant.archivedAt
-                          ? "This plant will appear in your active list again."
-                          : "This plant will be hidden from the default list."}
-                      </p>
-                    </div>
-                    <div class="px-6 py-4">
-                      <p class="text-sm text-gray-600 leading-relaxed">
-                        {plant.archivedAt
-                          ? `Unarchive "${plant.name}"?`
-                          : `Archive "${plant.name}"? You can unarchive it later.`}
-                      </p>
-                    </div>
-                    <div class="px-6 py-4 bg-gray-50 rounded-b-2xl flex justify-end space-x-3">
-                      <Button
-                        variant="outline"
-                        onClick={() => setShowArchiveConfirm(false)}
-                        disabled={archiving()}
-                        class="shadow-sm"
-                      >
-                        Cancel
-                      </Button>
-                      <Button
-                        variant="primary"
-                        onClick={handleArchiveToggle}
-                        loading={archiving()}
-                        disabled={archiving()}
-                        class="shadow-sm"
-                      >
-                        {plant.archivedAt ? "Unarchive" : "Archive"}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              </Show>
-            </div>
-          );
-        } else {
-          // Desktop layout (existing structure)
-          return (
-            <>
-              <div class="min-h-full pb-20 sm:pb-8">
-                {/* Header Section with improved mobile margins */}
-                <div class="px-4 sm:px-6 pt-4 sm:pt-6 pb-6">
-                  <div class="max-w-7xl mx-auto">
-                    <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 sm:gap-6">
-                      <div class="flex-1 min-w-0">
-                        <div class="flex items-center space-x-3 sm:space-x-4">
-                          <A
-                            href="/plants"
-                            class="flex-shrink-0 p-2 -ml-2 text-gray-400 hover:text-gray-600 hover:bg-gray-50 rounded-lg transition-colors duration-200"
-                            aria-label="Back to plants"
+                  <div class="p-4 space-y-2">
+                    {suggestions().map((suggestion) => (
+                      <div class="flex items-center gap-3 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2.5">
+                        <p class="flex-1 text-xs text-gray-700 leading-relaxed">
+                          {suggestion.description}
+                        </p>
+                        <div class="flex-shrink-0 flex gap-1">
+                          <button
+                            onClick={async () => {
+                              try {
+                                await coachApi.acceptSuggestion(suggestion.id);
+                                setSuggestions((prev) =>
+                                  prev.filter((s) => s.id !== suggestion.id),
+                                );
+                              } catch {
+                                // Silently ignore
+                              }
+                            }}
+                            class="w-7 h-7 rounded-full bg-green-100 text-green-600 flex items-center justify-center hover:bg-green-200 transition-colors"
+                            title="Accept"
                           >
                             <svg
-                              class="h-5 w-5 sm:h-6 sm:w-6"
+                              class="w-3.5 h-3.5"
                               fill="none"
-                              viewBox="0 0 24 24"
                               stroke="currentColor"
+                              viewBox="0 0 24 24"
                             >
                               <path
                                 stroke-linecap="round"
                                 stroke-linejoin="round"
-                                stroke-width={2}
-                                d="M15 19l-7-7 7-7"
+                                stroke-width="2.5"
+                                d="M5 13l4 4L19 7"
                               />
                             </svg>
-                          </A>
-                          <div class="min-w-0 flex-1">
-                            <div class="flex items-center gap-3 mb-1">
-                              <h1 class="text-xl sm:text-2xl lg:text-3xl font-bold text-gray-900 truncate">
-                                {plant.name}
-                              </h1>
-                              <div class="flex-shrink-0">
-                                <div class="w-2 h-2 bg-green-400 rounded-full ring-2 ring-green-100"></div>
-                              </div>
-                            </div>
-                            <p class="text-sm sm:text-base text-gray-600 italic font-medium">
-                              {plant.genus}
-                            </p>
-                            <div class="flex items-center gap-4 mt-2">
-                              <div class="text-xs sm:text-sm text-gray-500">
-                                Added {formatDate(plant.createdAt)}
-                              </div>
-                            </div>
+                          </button>
+                          <button
+                            onClick={async () => {
+                              try {
+                                await coachApi.dismissSuggestion(suggestion.id);
+                                setSuggestions((prev) =>
+                                  prev.filter((s) => s.id !== suggestion.id),
+                                );
+                              } catch {
+                                // Silently ignore
+                              }
+                            }}
+                            class="w-7 h-7 rounded-full bg-gray-100 text-gray-400 flex items-center justify-center hover:bg-gray-200 transition-colors"
+                            title="Dismiss"
+                          >
+                            <svg
+                              class="w-3.5 h-3.5"
+                              fill="none"
+                              stroke="currentColor"
+                              viewBox="0 0 24 24"
+                            >
+                              <path
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                stroke-width="2"
+                                d="M6 18L18 6M6 6l12 12"
+                              />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </Show>
+
+              {/* Advanced: Activity Log & Timeline */}
+              <details class="bg-white shadow-sm rounded-xl border border-gray-200 overflow-hidden">
+                <summary class="px-4 py-4 cursor-pointer list-none select-none flex items-center justify-between gap-3 bg-gray-50/60">
+                  <h2 class="text-base font-semibold text-gray-900">
+                    Advanced
+                  </h2>
+                  <span class="text-xs text-gray-500">Expand</span>
+                </summary>
+                <div class="p-4 border-t border-gray-100 space-y-4">
+                  <ActivityLog plant={plant} />
+                  <PlantHistoryTimeline plant={plant} />
+                </div>
+              </details>
+            </div>
+          </>
+        );
+
+        const renderDesktop = () => (
+          <div class="px-4 pb-8 sm:px-0">
+            <A
+              href="/plants"
+              class="mb-4 inline-flex items-center gap-1 text-sm font-medium text-gray-600 hover:text-gray-900"
+            >
+              <span aria-hidden="true">{"\u2190"}</span> All plants
+            </A>
+            <div class="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] lg:items-start">
+              <div class="aspect-video overflow-hidden rounded-2xl border border-gray-200 lg:sticky lg:top-6 lg:aspect-square">
+                <Show
+                  when={plant.previewUrl}
+                  fallback={
+                    <div class="flex h-full w-full items-center justify-center bg-gradient-to-br from-green-400 via-green-500 to-green-600 text-6xl">
+                      {"\uD83E\uDEB4"}
+                    </div>
+                  }
+                >
+                  <img
+                    src={plant.previewUrl!}
+                    alt={plant.name}
+                    class="h-full w-full object-cover"
+                  />
+                </Show>
+              </div>
+              <div class="min-w-0 space-y-5">
+                <header class="flex flex-wrap items-start justify-between gap-3">
+                  <div class="min-w-0">
+                    <h1 class="truncate text-2xl font-bold text-gray-900">
+                      {plant.name}
+                    </h1>
+                    <p class="text-sm italic text-gray-500">{plant.genus}</p>
+                    <div class="mt-1">
+                      <PlantHearts plantId={plant.id} class="text-sm" />
+                    </div>
+                  </div>
+                  <div class="flex gap-2">
+                    <A
+                      href={`/plants/${plant.id}/coach`}
+                      class="btn btn-primary btn-sm"
+                    >
+                      Plant Coach
+                    </A>
+                    <A
+                      href={`/plants/${plant.id}/edit`}
+                      class="btn btn-outline btn-sm"
+                    >
+                      Edit
+                    </A>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setShowArchiveConfirm(true)}
+                    >
+                      {plant.archivedAt ? "Unarchive" : "Archive"}
+                    </Button>
+                  </div>
+                </header>
+                {renderSections()}
+              </div>
+            </div>
+          </div>
+        );
+
+        return (
+          <>
+            <Show
+              when={isWide()}
+              fallback={
+                <BottomSheet
+                  open={true}
+                  onDismiss={() => undefined}
+                  backdrop={renderBackdrop()}
+                  fullTopOffset={60}
+                  midFraction={0.5}
+                  collapsedVisibleHeight={80}
+                  bottomInset={82}
+                  dismissible={false}
+                  class="plant-detail-sheet"
+                >
+                  <div class="space-y-5 pb-32">
+                    {/* Plant name & health */}
+                    <div class="px-5 pt-1">
+                      <div class="flex items-center gap-3">
+                        <div class="flex-1 min-w-0">
+                          <h2 class="text-xl font-bold text-gray-900 truncate">
+                            {plant.name}
+                          </h2>
+                          <p class="text-sm text-gray-500 italic">
+                            {plant.genus}
+                          </p>
+                          <div class="mt-1">
+                            <PlantHearts plantId={plant.id} class="text-sm" />
                           </div>
                         </div>
                       </div>
-
-                      {/* Action Buttons */}
-                      <div class="flex items-center gap-2 sm:gap-3 flex-shrink-0">
-                        <A
-                          href={`/plants/${plant.id}/coach`}
-                          class="inline-flex items-center gap-2 px-3 sm:px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 hover:border-gray-400 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-primary-500 transition-all duration-200 shadow-sm"
-                        >
-                          <svg
-                            class="h-4 w-4"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                            stroke="currentColor"
-                          >
-                            <path
-                              stroke-linecap="round"
-                              stroke-linejoin="round"
-                              stroke-width={2}
-                              d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"
-                            />
-                          </svg>
-                          Coach
-                        </A>
-                        <A
-                          href={`/plants/${plant.id}/edit`}
-                          class="inline-flex items-center gap-2 px-3 sm:px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 hover:border-gray-400 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-primary-500 transition-all duration-200 shadow-sm"
-                        >
-                          <svg
-                            class="h-4 w-4"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                            stroke="currentColor"
-                          >
-                            <path
-                              stroke-linecap="round"
-                              stroke-linejoin="round"
-                              stroke-width={2}
-                              d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
-                            />
-                          </svg>
-                          Edit
-                        </A>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setShowArchiveConfirm(true)}
-                          loading={archiving()}
-                          disabled={archiving()}
-                          class="shadow-sm"
-                        >
-                          <svg
-                            class="h-4 w-4 mr-2"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                            stroke="currentColor"
-                          >
-                            <path
-                              stroke-linecap="round"
-                              stroke-linejoin="round"
-                              stroke-width={2}
-                              d="M5 8h14M7 8V6a1 1 0 011-1h8a1 1 0 011 1v2m-9 4h8m-8 4h8M6 8v10a2 2 0 002 2h8a2 2 0 002-2V8"
-                            />
-                          </svg>
-                          {plant.archivedAt ? "Unarchive" : "Archive"}
-                        </Button>
-                      </div>
                     </div>
+
+                    {renderSections()}
                   </div>
-                </div>
+                </BottomSheet>
+              }
+            >
+              {renderDesktop()}
+            </Show>
 
-                {/* Main Content */}
-                <div class="px-4 sm:px-6">
-                  <div class="max-w-5xl mx-auto space-y-6">
-                    <section class="bg-white shadow-sm rounded-xl sm:rounded-2xl border border-gray-200 overflow-hidden">
-                      <div class="px-4 sm:px-6 py-4 sm:py-5 border-b border-gray-100 bg-gray-50/50">
-                        <h2 class="text-base sm:text-lg font-semibold text-gray-900">
-                          Care Today
-                        </h2>
-                      </div>
-                      <div class="p-4 sm:p-6 space-y-4">
-                        {taskStatuses.map(({ task, status, overdue }) => (
-                          <div
-                            class={`rounded-xl border p-4 ${status.statusClass}`}
-                          >
-                            <div class="flex items-start justify-between gap-4">
-                              <div>
-                                <p class="text-sm font-semibold">
-                                  {task.icon || "🌱"} {status.title}
-                                </p>
-                                <p class="text-xs mt-1 opacity-90">
-                                  {status.detail}
-                                </p>
-                                <Show when={task.lastPerformed}>
-                                  <p class="text-xs mt-2 opacity-80">
-                                    Last: {formatDate(task.lastPerformed!)}
-                                  </p>
-                                </Show>
-                              </div>
-                              <QuickCareButton
-                                careTaskId={task.id}
-                                label={`${task.name} now`}
-                                overdue={overdue}
-                              />
-                            </div>
-                          </div>
-                        ))}
-                        <Show when={taskStatuses.length === 0}>
-                          <p class="text-sm text-gray-500">
-                            No care tasks configured.
-                          </p>
-                        </Show>
-                        <Show when={quickActionError()}>
-                          <p class="text-sm text-red-600">
-                            {quickActionError()}
-                          </p>
-                        </Show>
-                      </div>
-                    </section>
-
-                    <PhotoGallery
-                      plantId={plant.id}
-                      mode="preview"
-                      fullTimelineHref={`/plants/${plant.id}/photos`}
-                    />
-
-                    <PlantAttributes plantId={plant.id} />
-
-                    <PlantMemories plantId={plant.id} />
-
-                    <details class="bg-white shadow-sm rounded-xl sm:rounded-2xl border border-gray-200 overflow-hidden">
-                      <summary class="px-4 sm:px-6 py-4 sm:py-5 cursor-pointer list-none select-none flex items-center justify-between gap-3 bg-gray-50/50">
-                        <h2 class="text-base sm:text-lg font-semibold text-gray-900">
-                          Advanced
-                        </h2>
-                        <span class="text-sm text-gray-500">Expand</span>
-                      </summary>
-                      <div class="p-4 sm:p-6 border-t border-gray-100 space-y-6">
-                        <ActivityLog plant={plant} />
-                        <PlantHistoryTimeline plant={plant} />
-                      </div>
-                    </details>
+            {/* Archive confirmation modal */}
+            <Show when={showArchiveConfirm()}>
+              <div class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-[70]">
+                <div class="bg-white rounded-2xl max-w-md w-full shadow-2xl ring-1 ring-gray-200">
+                  <div class="px-6 py-5 border-b border-gray-100">
+                    <h3 class="text-lg font-semibold text-gray-900">
+                      {plant.archivedAt ? "Unarchive Plant" : "Archive Plant"}
+                    </h3>
+                    <p class="text-sm text-gray-500">
+                      {plant.archivedAt
+                        ? "This plant will appear in your active list again."
+                        : "This plant will be hidden from the default list."}
+                    </p>
+                  </div>
+                  <div class="px-6 py-4">
+                    <p class="text-sm text-gray-600 leading-relaxed">
+                      {plant.archivedAt
+                        ? `Unarchive "${plant.name}"?`
+                        : `Archive "${plant.name}"? You can unarchive it later.`}
+                    </p>
+                  </div>
+                  <div class="px-6 py-4 bg-gray-50 rounded-b-2xl flex justify-end space-x-3">
+                    <Button
+                      variant="outline"
+                      onClick={() => setShowArchiveConfirm(false)}
+                      disabled={archiving()}
+                      class="shadow-sm"
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      variant="primary"
+                      onClick={handleArchiveToggle}
+                      loading={archiving()}
+                      disabled={archiving()}
+                      class="shadow-sm"
+                    >
+                      {plant.archivedAt ? "Unarchive" : "Archive"}
+                    </Button>
                   </div>
                 </div>
               </div>
-
-              <Show when={showArchiveConfirm()}>
-                <div class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-                  <div class="bg-white rounded-2xl max-w-md w-full shadow-2xl ring-1 ring-gray-200">
-                    <div class="px-6 py-5 border-b border-gray-100">
-                      <h3 class="text-lg font-semibold text-gray-900">
-                        {plant.archivedAt ? "Unarchive Plant" : "Archive Plant"}
-                      </h3>
-                      <p class="text-sm text-gray-500">
-                        {plant.archivedAt
-                          ? "This plant will appear in your active list again."
-                          : "This plant will be hidden from the default list."}
-                      </p>
-                    </div>
-                    <div class="px-6 py-4">
-                      <p class="text-sm text-gray-600 leading-relaxed">
-                        {plant.archivedAt
-                          ? `Unarchive "${plant.name}"?`
-                          : `Archive "${plant.name}"? You can unarchive it later.`}
-                      </p>
-                    </div>
-                    <div class="px-6 py-4 bg-gray-50 rounded-b-2xl flex justify-end space-x-3">
-                      <Button
-                        variant="outline"
-                        onClick={() => setShowArchiveConfirm(false)}
-                        disabled={archiving()}
-                        class="shadow-sm"
-                      >
-                        Cancel
-                      </Button>
-                      <Button
-                        variant="primary"
-                        onClick={handleArchiveToggle}
-                        loading={archiving()}
-                        disabled={archiving()}
-                        class="shadow-sm"
-                      >
-                        {plant.archivedAt ? "Unarchive" : "Archive"}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              </Show>
-            </>
-          );
-        }
+            </Show>
+          </>
+        );
       })()}
     </Show>
   );

@@ -3,6 +3,7 @@ import {
   JSX,
   createSignal,
   createEffect,
+  onMount,
   onCleanup,
   Show,
 } from "solid-js";
@@ -18,6 +19,9 @@ interface AppLayoutProps {
 export const AppLayout: Component<AppLayoutProps> = (props) => {
   const [showUserMenu, setShowUserMenu] = createSignal(false);
   const [avatarLoadError, setAvatarLoadError] = createSignal(false);
+  const [keyboardVisible, setKeyboardVisible] = createSignal(false);
+  const [visualViewportHeight, setVisualViewportHeight] = createSignal(0);
+  const [visualViewportTop, setVisualViewportTop] = createSignal(0);
 
   createEffect(() => {
     if (authStore.isAuthenticated) {
@@ -34,7 +38,41 @@ export const AppLayout: Component<AppLayoutProps> = (props) => {
 
   onCleanup(() => remindersStore.stopPolling());
 
-  // Check if we're on the calendar page and should hide the top nav on mobile
+  // Keep the mobile shell aligned with the visible area when the keyboard
+  // resizes and pans the visual viewport on iOS.
+  onMount(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+
+    let baselineHeight = window.innerHeight;
+    const KEYBOARD_THRESHOLD = 150;
+
+    const onViewportChange = () => {
+      const activeElement = document.activeElement;
+      const hasEditableFocus =
+        activeElement instanceof HTMLInputElement ||
+        activeElement instanceof HTMLTextAreaElement ||
+        (activeElement instanceof HTMLElement && activeElement.isContentEditable);
+      const isKeyboardVisible =
+        hasEditableFocus && baselineHeight - vv.height > KEYBOARD_THRESHOLD;
+
+      if (!isKeyboardVisible) {
+        baselineHeight = vv.height;
+      }
+
+      setKeyboardVisible(isKeyboardVisible);
+      setVisualViewportHeight(vv.height);
+      setVisualViewportTop(vv.offsetTop);
+    };
+
+    onViewportChange();
+    vv.addEventListener("resize", onViewportChange);
+    vv.addEventListener("scroll", onViewportChange);
+    onCleanup(() => {
+      vv.removeEventListener("resize", onViewportChange);
+      vv.removeEventListener("scroll", onViewportChange);
+    });
+  });
 
   const handleLogout = async () => {
     await authStore.logout();
@@ -42,7 +80,11 @@ export const AppLayout: Component<AppLayoutProps> = (props) => {
   };
 
   return (
-    <div class="bg-gray-50 mobile-content-container sm:min-h-screen">
+    <div
+      class="bg-gray-50 mobile-content-container sm:min-h-screen"
+      classList={{ "mobile-keyboard-visible": keyboardVisible() }}
+      style={`--visual-viewport-height: ${visualViewportHeight()}px; --visual-viewport-top: ${visualViewportTop()}px`}
+    >
       {/* Desktop Navigation */}
       <nav
         class={`bg-white shadow-sm border-b border-gray-200 sm:block hidden`}
@@ -332,8 +374,8 @@ export const AppLayout: Component<AppLayoutProps> = (props) => {
         <div class="flex-1 min-h-0 flex flex-col">{props.children}</div>
       </main>
 
-      {/* Bottom Navigation */}
-      <div class="mobile-nav-area">
+      {/* Bottom Navigation — hidden when virtual keyboard is open */}
+      <div class="mobile-nav-area" classList={{ "mobile-nav-hidden": keyboardVisible() }}>
         <BottomNavigation />
       </div>
     </div>

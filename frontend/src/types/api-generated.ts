@@ -791,6 +791,8 @@ export interface components {
             createdAt: string;
             id: string;
             imageUrl?: string | null;
+            /** @description Interactive input widgets attached to this message (only on assistant messages) */
+            inputRequests?: components["schemas"]["InputRequest"][];
             role: string;
             suggestions: components["schemas"]["CoachSuggestion"][];
         };
@@ -972,8 +974,8 @@ export interface components {
              * @description 0.0–5.0, rounded to nearest 0.5
              */
             hearts: number;
-            /** @description AI-generated explanation of health status */
-            reasoning?: string | null;
+            /** @description Documented explanation of the evidence and calculation behind this score */
+            reasoning: string;
             /** Format: double */
             score: number;
             /** Format: date-time */
@@ -992,6 +994,12 @@ export interface components {
             auto_select: boolean;
             /** @description List of candidate species, sorted by confidence (highest first) */
             candidates: components["schemas"]["PlantCandidate"][];
+        };
+        InputRequest: {
+            /** @description Template-specific parameters */
+            params: unknown;
+            /** @description Widget template type: toggle, slider, select, multi_select, photo, text */
+            template: string;
         };
         InviteInfo: {
             code: string;

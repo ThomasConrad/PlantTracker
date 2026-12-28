@@ -243,7 +243,7 @@ pub async fn identify_plant(
         })?;
 
     // Parse the AI response text as our identification schema
-    let ai_response: AiIdentifyResponse = parse_ai_identify_response(&raw_response)?;
+    let ai_response = normalize_ai_identify_response(parse_ai_identify_response(&raw_response)?);
 
     debug!(
         "AI returned {} candidates, notes: {:?}",
@@ -478,6 +478,59 @@ fn extract_genus(scientific_name: &str) -> String {
         .to_string()
 }
 
+fn normalize_ai_identify_response(mut response: AiIdentifyResponse) -> AiIdentifyResponse {
+    response.analysis_notes = normalize_identification_text(&response.analysis_notes);
+
+    for candidate in &mut response.candidates {
+        candidate.scientific_name = normalize_identification_text(&candidate.scientific_name);
+        candidate.common_name = candidate
+            .common_name
+            .as_deref()
+            .map(normalize_identification_text);
+        candidate.reasoning = normalize_identification_text(&candidate.reasoning);
+
+        if let Some(care) = &mut candidate.care_suggestions {
+            care.light_requirement = care
+                .light_requirement
+                .as_deref()
+                .map(normalize_identification_text);
+            care.humidity_notes = care
+                .humidity_notes
+                .as_deref()
+                .map(normalize_identification_text);
+            care.temperature_notes = care
+                .temperature_notes
+                .as_deref()
+                .map(normalize_identification_text);
+            care.additional_notes = care
+                .additional_notes
+                .as_deref()
+                .map(normalize_identification_text);
+
+            for attribute in &mut care.attributes {
+                attribute.key = normalize_identification_text(&attribute.key);
+                attribute.label = normalize_identification_text(&attribute.label);
+                attribute.value = normalize_identification_text(&attribute.value);
+                attribute.category = attribute
+                    .category
+                    .as_deref()
+                    .map(normalize_identification_text);
+            }
+        }
+    }
+
+    response
+}
+
+fn normalize_identification_text(text: &str) -> String {
+    text.replace("متوسط", "moderate")
+        .replace("منخفض", "low")
+        .replace("عالي", "high")
+        .replace("مرتفعة", "high")
+        .replace("إلى", "to")
+        .replace("الى", "to")
+}
+
 /// Ensures that well-known SuggestedCare fields (light, humidity, temperature) are also
 /// present as attributes so the frontend can store them uniformly.
 fn ensure_standard_attributes(candidate: &mut PlantCandidate) {
@@ -487,7 +540,12 @@ fn ensure_standard_attributes(candidate: &mut PlantCandidate) {
 
     // Light requirement -> attribute
     if let Some(light_val) = light {
-        if !candidate.suggested_care.attributes.iter().any(|a| a.key == "light") {
+        if !candidate
+            .suggested_care
+            .attributes
+            .iter()
+            .any(|a| a.key == "light")
+        {
             candidate.suggested_care.attributes.insert(
                 0,
                 SuggestedAttribute {
@@ -503,7 +561,12 @@ fn ensure_standard_attributes(candidate: &mut PlantCandidate) {
 
     // Humidity -> attribute
     if let Some(humidity_val) = humidity {
-        if !candidate.suggested_care.attributes.iter().any(|a| a.key == "humidity") {
+        if !candidate
+            .suggested_care
+            .attributes
+            .iter()
+            .any(|a| a.key == "humidity")
+        {
             let pos = candidate
                 .suggested_care
                 .attributes
@@ -526,7 +589,12 @@ fn ensure_standard_attributes(candidate: &mut PlantCandidate) {
 
     // Temperature -> attribute
     if let Some(temp_val) = temp {
-        if !candidate.suggested_care.attributes.iter().any(|a| a.key == "temperature") {
+        if !candidate
+            .suggested_care
+            .attributes
+            .iter()
+            .any(|a| a.key == "temperature")
+        {
             let pos = candidate
                 .suggested_care
                 .attributes
@@ -596,6 +664,7 @@ RESPONSE FORMAT — respond with a single JSON object:
 }
 
 RULES:
+- All user-visible text values must be English only. Do not use non-English words in common_name, reasoning, analysis_notes, care_suggestions, or attribute values.
 - confidence is a float 0.0 to 1.0. Be honest and calibrated — 0.95+ only when you are very certain.
 - Include 1-5 candidates, sorted by confidence (highest first).
 - Only include candidates with confidence > 0.1.

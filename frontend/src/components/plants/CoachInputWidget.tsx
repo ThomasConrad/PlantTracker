@@ -1,5 +1,12 @@
 import { Component, createSignal, For, Show } from "solid-js";
-import type { InputRequest, SliderParams, SelectParams, ToggleParams, PhotoParams } from "@/api/coach";
+import type {
+  InputRequest,
+  SliderParams,
+  SelectParams,
+  ToggleParams,
+  PhotoParams,
+  TextParams,
+} from "@/api/coach";
 import { Button } from "@/components/ui/Button";
 import { compressImage } from "@/utils/imageCompress";
 
@@ -153,6 +160,37 @@ const PhotoWidget: Component<{ params: PhotoParams; onSubmit: (key: string, valu
   );
 };
 
+const TextWidget: Component<{ params: TextParams; onSubmit: (key: string, value: string) => void; disabled?: boolean }> = (props) => {
+  const [value, setValue] = createSignal("");
+  const [submitted, setSubmitted] = createSignal(false);
+
+  const handleSubmit = () => {
+    const trimmed = value().trim();
+    if (!trimmed) return;
+    setSubmitted(true);
+    props.onSubmit(props.params.key, trimmed);
+  };
+
+  return (
+    <div class="py-1 space-y-2">
+      <span class="text-sm text-gray-700 dark:text-gray-200">{props.params.label}</span>
+      <textarea
+        value={value()}
+        onInput={(e) => setValue(e.currentTarget.value)}
+        placeholder={props.params.placeholder}
+        disabled={props.disabled || submitted()}
+        rows={2}
+        class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-primary-500"
+      />
+      <Show when={!submitted()}>
+        <Button size="sm" variant="primary" onClick={handleSubmit} disabled={props.disabled || value().trim().length === 0}>
+          Send
+        </Button>
+      </Show>
+    </div>
+  );
+};
+
 export const CoachInputWidget: Component<CoachInputWidgetProps> = (props) => {
   return (
     <div class="mt-2 p-3 bg-white dark:bg-gray-700 rounded-lg border border-gray-200 dark:border-gray-600">
@@ -170,6 +208,9 @@ export const CoachInputWidget: Component<CoachInputWidgetProps> = (props) => {
       )}
       {props.request.template === "photo" && (
         <PhotoWidget params={props.request.params as PhotoParams} onSubmit={props.onSubmit} disabled={props.disabled} />
+      )}
+      {props.request.template === "text" && (
+        <TextWidget params={props.request.params as TextParams} onSubmit={props.onSubmit} disabled={props.disabled} />
       )}
     </div>
   );

@@ -172,16 +172,21 @@ async fn get_health(
     AuthenticatedUser(user): AuthenticatedUser,
     Path(plant_id): Path<Uuid>,
 ) -> Result<Json<HealthHearts>, AppError> {
-    // Get latest score, or compute a basic one from care task adherence
-    let score = db::get_latest_health_score(&app_state.pool, &plant_id, &user.id).await?;
+    Ok(Json(
+        get_health_snapshot(&app_state.pool, &plant_id, &user.id).await?,
+    ))
+}
 
-    match score {
-        Some(s) => Ok(Json(s.to_hearts())),
-        None => {
-            // No score yet — compute a basic one from care adherence
-            let hearts = compute_basic_health(&app_state.pool, &plant_id, &user.id).await;
-            Ok(Json(hearts))
-        }
+/// Get the same documented health snapshot shown in the UI so other features,
+/// such as the coach, can explain and act on the score consistently.
+pub(crate) async fn get_health_snapshot(
+    pool: &crate::database::DatabasePool,
+    plant_id: &Uuid,
+    user_id: &str,
+) -> Result<HealthHearts, AppError> {
+    match db::get_latest_health_score(pool, plant_id, user_id).await? {
+        Some(score) => Ok(score.to_hearts()),
+        None => Ok(compute_basic_health(pool, plant_id, user_id).await),
     }
 }
 
@@ -196,14 +201,35 @@ async fn compute_basic_health(
             .await
             .ok();
 
-    let score = match tasks {
+    let (score, reasoning) = match tasks {
         Some(resp) if !resp.tasks.is_empty() => {
             let total = resp.tasks.len() as f64;
-            let overdue = resp.tasks.iter().filter(|t| t.is_due).count() as f64;
+            let overdue_tasks = resp
+                .tasks
+                .iter()
+                .filter(|t| t.is_due)
+                .map(|t| t.task.name.as_str())
+                .collect::<Vec<_>>();
+            let overdue = overdue_tasks.len() as f64;
             // Simple: 1.0 if nothing overdue, decreases with overdue ratio
-            (1.0 - (overdue / total) * 0.6).max(0.2)
+            let score = (1.0 - (overdue / total) * 0.6).max(0.2);
+            let overdue_detail = if overdue_tasks.is_empty() {
+                "none".to_string()
+            } else {
+                overdue_tasks.join(", ")
+            };
+            (
+                score,
+                format!(
+                    "Provisional health based on documented care adherence: {} of {} care tasks overdue ({}). A photo assessment is needed to document the plant's visible condition.",
+                    overdue as usize, total as usize, overdue_detail
+                ),
+            )
         }
-        _ => 0.8, // No tasks = assume healthy (new plant)
+        _ => (
+            0.8,
+            "Provisional 4/5 baseline because no photo health assessment or care tasks are documented yet. Add a current photo and care schedule for an evidence-based score.".to_string(),
+        ),
     };
 
     let hearts = (score * 5.0 * 2.0).round() / 2.0;
@@ -211,7 +237,7 @@ async fn compute_basic_health(
         hearts,
         score,
         scored_at: None,
-        reasoning: None,
+        reasoning,
     }
 }
 
@@ -234,6 +260,8 @@ SCORING GUIDE:
 - 2: Poor — significant problems (widespread wilting, heavy pest infestation, major leaf loss)
 - 1: Critical — plant is in serious decline (severe rot, mostly dead leaves, needs immediate intervention)
 
+For every score below 5, provide practical improvement nudges. Each nudge must explain why the documented visual evidence supports the action and why the action should help. Do not guess beyond visible evidence.
+
 Respond with ONLY a JSON object, no other text."#;
 
 /// AI response schema for health assessment
@@ -255,10 +283,28 @@ fn health_assessment_schema() -> serde_json::Value {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "List of specific observations (e.g. 'yellowing lower leaves', 'new growth tips visible')"
+            },
+            "nudges": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string" },
+                        "why": { "type": "string" }
+                    },
+                    "required": ["action", "why"]
+                },
+                "description": "Practical improvement actions with evidence-based explanations; required for scores below 5"
             }
         },
-        "required": ["score", "reasoning", "observations"]
+        "required": ["score", "reasoning", "observations", "nudges"]
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AiHealthNudge {
+    action: String,
+    why: String,
 }
 
 /// AI response from health assessment
@@ -266,8 +312,14 @@ fn health_assessment_schema() -> serde_json::Value {
 struct AiHealthAssessment {
     score: u8,
     reasoning: String,
-    #[allow(dead_code)]
     observations: Vec<String>,
+    nudges: Vec<AiHealthNudge>,
+}
+
+#[derive(Debug)]
+struct CareAdherenceAssessment {
+    score: f64,
+    reasoning: String,
 }
 
 #[utoipa::path(
@@ -383,10 +435,12 @@ async fn assess_health(
     let normalized_score = (clamped_score as f64 - 1.0) / 4.0;
 
     // Also compute care adherence for a blended score
-    let care_score = compute_care_adherence(&app_state.pool, &plant_id, &user.id).await;
+    let care = compute_care_adherence(&app_state.pool, &plant_id, &user.id).await;
 
     // Blend: 70% AI vision, 30% care adherence
-    let blended_score = normalized_score * 0.7 + care_score * 0.3;
+    let blended_score = normalized_score * 0.7 + care.score * 0.3;
+    let documented_reasoning =
+        build_documented_health_reasoning(&assessment, care.score, &care.reasoning, blended_score);
 
     // Store the score
     let stored = db::store_health_score(
@@ -394,19 +448,36 @@ async fn assess_health(
         &plant_id,
         &user.id,
         blended_score,
-        Some(care_score),
+        Some(care.score),
         None,
         Some(normalized_score),
-        Some(&assessment.reasoning),
+        Some(&documented_reasoning),
     )
     .await?;
 
+    let hearts = stored.to_hearts();
+    if hearts.hearts < 5.0 {
+        let nudges = health_nudges_with_care_context(&assessment.nudges, &care);
+        if let Err(error) = store_health_nudge_message(
+            &app_state.pool,
+            &plant_id,
+            &user.id,
+            &plant.name,
+            &hearts,
+            &nudges,
+        )
+        .await
+        {
+            warn!("Failed to store automatic health nudges: {}", error);
+        }
+    }
+
     info!(
         "Health assessment stored for plant {}: score={:.2} (AI={}, care={:.2}, blended={:.2})",
-        plant_id, stored.score, clamped_score, care_score, blended_score
+        plant_id, stored.score, clamped_score, care.score, blended_score
     );
 
-    Ok(Json(stored.to_hearts()))
+    Ok(Json(hearts))
 }
 
 /// Compute care adherence score (0.0-1.0) from care task status
@@ -414,7 +485,7 @@ async fn compute_care_adherence(
     pool: &crate::database::DatabasePool,
     plant_id: &Uuid,
     user_id: &str,
-) -> f64 {
+) -> CareAdherenceAssessment {
     let tasks =
         crate::database::care_tasks::list_care_tasks_for_plant(pool, plant_id, user_id, false)
             .await
@@ -423,11 +494,117 @@ async fn compute_care_adherence(
     match tasks {
         Some(resp) if !resp.tasks.is_empty() => {
             let total = resp.tasks.len() as f64;
-            let overdue = resp.tasks.iter().filter(|t| t.is_due).count() as f64;
-            (1.0 - (overdue / total)).max(0.0)
+            let overdue_tasks = resp
+                .tasks
+                .iter()
+                .filter(|t| t.is_due)
+                .map(|t| t.task.name.as_str())
+                .collect::<Vec<_>>();
+            let overdue = overdue_tasks.len() as f64;
+            CareAdherenceAssessment {
+                score: (1.0 - (overdue / total)).max(0.0),
+                reasoning: if overdue_tasks.is_empty() {
+                    format!("0 of {} documented care tasks are overdue", total as usize)
+                } else {
+                    format!(
+                        "{} of {} documented care tasks are overdue: {}",
+                        overdue as usize,
+                        total as usize,
+                        overdue_tasks.join(", ")
+                    )
+                },
+            }
         }
-        _ => 1.0, // No tasks = assume perfect adherence
+        _ => CareAdherenceAssessment {
+            score: 1.0,
+            reasoning: "no care tasks are documented, so care adherence is provisionally treated as complete".to_string(),
+        },
     }
+}
+
+fn build_documented_health_reasoning(
+    assessment: &AiHealthAssessment,
+    care_score: f64,
+    care_reasoning: &str,
+    blended_score: f64,
+) -> String {
+    let observations = if assessment.observations.is_empty() {
+        "no separate visual observations documented".to_string()
+    } else {
+        assessment.observations.join("; ")
+    };
+
+    format!(
+        "Documented health basis: visual assessment {}/5, weighted 70% ({}) with observations: {}. Care adherence {:.0}%, weighted 30% ({}). Combined health: {:.1}/5.",
+        assessment.score.clamp(1, 5),
+        assessment.reasoning,
+        observations,
+        care_score * 100.0,
+        care_reasoning,
+        blended_score * 5.0
+    )
+}
+
+fn health_nudges_with_care_context(
+    visual_nudges: &[AiHealthNudge],
+    care: &CareAdherenceAssessment,
+) -> Vec<AiHealthNudge> {
+    let mut nudges = visual_nudges.to_vec();
+    if care.score < 1.0 {
+        nudges.push(AiHealthNudge {
+            action: "Complete the overdue care tasks, checking the plant before each action."
+                .to_string(),
+            why: format!(
+                "{}; restoring documented care adherence removes that source of lost hearts.",
+                care.reasoning
+            ),
+        });
+    }
+    nudges
+}
+
+async fn store_health_nudge_message(
+    pool: &crate::database::DatabasePool,
+    plant_id: &Uuid,
+    user_id: &str,
+    plant_name: &str,
+    health: &HealthHearts,
+    nudges: &[AiHealthNudge],
+) -> anyhow::Result<()> {
+    let conversation =
+        crate::database::coach::get_or_create_conversation(pool, &plant_id.to_string(), user_id)
+            .await?;
+    let nudge_text = if nudges.is_empty() {
+        "Nudge: Gather more current evidence before changing care. Why: the documented score is below full, but it does not support a specific corrective action yet.".to_string()
+    } else {
+        nudges
+            .iter()
+            .map(|nudge| format!("Nudge: {} Why: {}", nudge.action, nudge.why))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let content = format!(
+        "{} is at {:.1}/5 hearts.\nWhy: {}\n{}",
+        plant_name, health.hearts, health.reasoning, nudge_text
+    );
+    let already_latest = crate::database::coach::get_messages(pool, &conversation.id)
+        .await?
+        .last()
+        .is_some_and(|message| message.role == "assistant" && message.content == content);
+    if already_latest {
+        return Ok(());
+    }
+
+    crate::database::coach::insert_message(
+        pool,
+        &conversation.id,
+        "assistant",
+        &content,
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
 }
 
 // ─── Background Health Assessment (for photo upload hook) ────────────────────
@@ -529,20 +706,38 @@ pub async fn run_health_assessment(
 
     let clamped_score = assessment.score.clamp(1, 5);
     let normalized_score = (clamped_score as f64 - 1.0) / 4.0;
-    let care_score = compute_care_adherence(&app_state.pool, plant_id, user_id).await;
-    let blended_score = normalized_score * 0.7 + care_score * 0.3;
+    let care = compute_care_adherence(&app_state.pool, plant_id, user_id).await;
+    let blended_score = normalized_score * 0.7 + care.score * 0.3;
+    let documented_reasoning =
+        build_documented_health_reasoning(&assessment, care.score, &care.reasoning, blended_score);
 
-    db::store_health_score(
+    let stored = db::store_health_score(
         &app_state.pool,
         plant_id,
         user_id,
         blended_score,
-        Some(care_score),
+        Some(care.score),
         None,
         Some(normalized_score),
-        Some(&assessment.reasoning),
+        Some(&documented_reasoning),
     )
     .await?;
+    let hearts = stored.to_hearts();
+    if hearts.hearts < 5.0 {
+        let nudges = health_nudges_with_care_context(&assessment.nudges, &care);
+        if let Err(error) = store_health_nudge_message(
+            &app_state.pool,
+            plant_id,
+            user_id,
+            &plant.name,
+            &hearts,
+            &nudges,
+        )
+        .await
+        {
+            warn!("Failed to store automatic health nudges: {}", error);
+        }
+    }
 
     info!(
         "Background health assessment complete for plant {}: score={}",
@@ -552,7 +747,7 @@ pub async fn run_health_assessment(
     Ok(HealthAssessmentResult {
         blended_score,
         raw_ai_score: clamped_score as u8,
-        reasoning: assessment.reasoning,
+        reasoning: documented_reasoning,
         plant_name: plant.name,
     })
 }
@@ -669,5 +864,47 @@ mod tests {
         assert_eq!(result.raw_ai_score, 4);
         assert_eq!(result.plant_name, "Fern");
         assert!(result.blended_score > 0.0 && result.blended_score <= 1.0);
+    }
+
+    #[test]
+    fn documented_health_reasoning_includes_evidence_and_weighting() {
+        let assessment = AiHealthAssessment {
+            score: 3,
+            reasoning: "Several lower leaves are yellowing.".to_string(),
+            observations: vec![
+                "yellow lower leaves".to_string(),
+                "firm new growth".to_string(),
+            ],
+            nudges: vec![AiHealthNudge {
+                action: "Check soil moisture before watering.".to_string(),
+                why: "Yellowing can be associated with excess moisture.".to_string(),
+            }],
+        };
+
+        let reasoning = build_documented_health_reasoning(
+            &assessment,
+            0.5,
+            "1 of 2 documented care tasks are overdue: Water",
+            0.475,
+        );
+
+        assert!(reasoning.contains("visual assessment 3/5, weighted 70%"));
+        assert!(reasoning.contains("yellow lower leaves; firm new growth"));
+        assert!(reasoning.contains("Care adherence 50%, weighted 30%"));
+        assert!(reasoning.contains("Combined health: 2.4/5"));
+    }
+
+    #[test]
+    fn overdue_care_adds_an_explained_nudge() {
+        let care = CareAdherenceAssessment {
+            score: 0.5,
+            reasoning: "1 of 2 documented care tasks are overdue: Water".to_string(),
+        };
+
+        let nudges = health_nudges_with_care_context(&[], &care);
+
+        assert_eq!(nudges.len(), 1);
+        assert!(nudges[0].action.contains("overdue care tasks"));
+        assert!(nudges[0].why.contains("source of lost hearts"));
     }
 }

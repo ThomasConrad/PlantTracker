@@ -18,7 +18,7 @@ use models::{
         ReorderCareTasksRequest, UpdateCareTaskRequest,
     },
     coach::{
-        CoachMessage, CoachMessageResponse, CoachMessagesResponse, CoachSuggestion,
+        CoachMessage, CoachMessageResponse, CoachMessagesResponse, CoachSuggestion, InputRequest,
         SendCoachMessageRequest,
     },
     google_oauth::{
@@ -188,6 +188,7 @@ use models::plant_attribute::{
             CoachMessageResponse,
             CoachMessagesResponse,
             CoachSuggestion,
+            InputRequest,
             SendCoachMessageRequest,
             PlantMemory,
             PlantMemoriesResponse,

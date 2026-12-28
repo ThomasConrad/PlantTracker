@@ -15,12 +15,54 @@ import type { PlantCandidate, IdentifyPlantResponse } from "@/api/client";
 import { plantsStore } from "@/stores/plants";
 import type { PlantFormData, CareTaskFormData, PlantAttributeFormData } from "@/types";
 
-type WizardStep = "capture" | "analyzing" | "candidates" | "creating" | "form";
+type WizardStep =
+  | "capture"
+  | "analyzing"
+  | "candidates"
+  | "review"
+  | "creating"
+  | "form";
 
 interface Props {
   /** If true, the user has no AI configured — show manual-only */
   aiUnavailable?: boolean;
 }
+
+const decodeUnicodeEscapes = (text: string) =>
+  text.replace(/\\u([0-9a-f]{4})/gi, (_, code: string) =>
+    String.fromCharCode(Number.parseInt(code, 16)),
+  );
+
+const normalizeCandidate = (candidate: PlantCandidate): PlantCandidate => ({
+  ...candidate,
+  scientific_name: decodeUnicodeEscapes(candidate.scientific_name),
+  common_name: candidate.common_name
+    ? decodeUnicodeEscapes(candidate.common_name)
+    : candidate.common_name,
+  genus: decodeUnicodeEscapes(candidate.genus),
+  reasoning: decodeUnicodeEscapes(candidate.reasoning),
+  suggested_care: {
+    ...candidate.suggested_care,
+    light_requirement: candidate.suggested_care.light_requirement
+      ? decodeUnicodeEscapes(candidate.suggested_care.light_requirement)
+      : candidate.suggested_care.light_requirement,
+    humidity_notes: candidate.suggested_care.humidity_notes
+      ? decodeUnicodeEscapes(candidate.suggested_care.humidity_notes)
+      : candidate.suggested_care.humidity_notes,
+    temperature_notes: candidate.suggested_care.temperature_notes
+      ? decodeUnicodeEscapes(candidate.suggested_care.temperature_notes)
+      : candidate.suggested_care.temperature_notes,
+    additional_notes: candidate.suggested_care.additional_notes
+      ? decodeUnicodeEscapes(candidate.suggested_care.additional_notes)
+      : candidate.suggested_care.additional_notes,
+    attributes: candidate.suggested_care.attributes?.map((attribute) => ({
+      ...attribute,
+      label: decodeUnicodeEscapes(attribute.label),
+      value: decodeUnicodeEscapes(attribute.value),
+      icon: attribute.icon ? decodeUnicodeEscapes(attribute.icon) : attribute.icon,
+    })),
+  },
+});
 
 export const PlantCreationWizard: Component<Props> = (props) => {
   const navigate = useNavigate();
@@ -178,14 +220,18 @@ export const PlantCreationWizard: Component<Props> = (props) => {
     setError(null);
 
     try {
-      const result = await apiClient.identifyPlant(dataUrl);
+      const rawResult = await apiClient.identifyPlant(dataUrl);
+      const result = {
+        ...rawResult,
+        analysis_notes: decodeUnicodeEscapes(rawResult.analysis_notes),
+        candidates: rawResult.candidates.map(normalizeCandidate),
+      };
       setIdentifyResult(result);
 
       if (result.auto_select && result.candidates.length > 0) {
-        // High confidence single match — auto-create the plant
         const candidate = result.candidates[0];
         setSelectedCandidate(candidate);
-        await autoCreatePlant(candidate);
+        setStep("review");
       } else if (result.candidates.length === 0) {
         // No identification possible
         setError(
@@ -350,6 +396,9 @@ export const PlantCreationWizard: Component<Props> = (props) => {
                   <Match when={step() === "candidates"}>
                     Select the best match
                   </Match>
+                  <Match when={step() === "review"}>
+                    Confirm the identification
+                  </Match>
                   <Match when={step() === "creating"}>
                     Setting up your plant...
                   </Match>
@@ -373,6 +422,7 @@ export const PlantCreationWizard: Component<Props> = (props) => {
                 completed={
                   step() === "analyzing" ||
                   step() === "candidates" ||
+                  step() === "review" ||
                   step() === "creating" ||
                   step() === "form"
                 }
@@ -380,16 +430,31 @@ export const PlantCreationWizard: Component<Props> = (props) => {
               />
               <StepLine
                 completed={
-                  step() === "candidates" || step() === "creating" || step() === "form"
+                  step() === "candidates" ||
+                  step() === "review" ||
+                  step() === "creating" ||
+                  step() === "form"
                 }
               />
               <StepDot
                 active={step() === "analyzing" || step() === "candidates"}
-                completed={step() === "creating" || step() === "form"}
+                completed={
+                  step() === "review" || step() === "creating" || step() === "form"
+                }
                 label="Identify"
               />
-              <StepLine completed={step() === "creating" || step() === "form"} />
-              <StepDot active={step() === "creating" || step() === "form"} completed={false} label={step() === "creating" ? "Creating" : "Details"} />
+              <StepLine
+                completed={
+                  step() === "review" || step() === "creating" || step() === "form"
+                }
+              />
+              <StepDot
+                active={
+                  step() === "review" || step() === "creating" || step() === "form"
+                }
+                completed={false}
+                label={step() === "creating" ? "Creating" : "Confirm"}
+              />
             </div>
           </div>
         </div>
@@ -630,11 +695,26 @@ export const PlantCreationWizard: Component<Props> = (props) => {
             <CandidateSelection
               candidates={identifyResult()?.candidates || []}
               analysisNotes={identifyResult()?.analysis_notes || ""}
+              fallbackImageUrl={imageDataUrl()}
               onSelect={(candidate) => {
                 setSelectedCandidate(candidate);
-                autoCreatePlant(candidate);
+                setStep("review");
               }}
-              onSkip={() => setStep("form")}
+              onSkip={() => {
+                setSelectedCandidate(null);
+                setStep("form");
+              }}
+            />
+          </Show>
+
+          {/* ─── STEP: Review ─────────────────────────────────────────────── */}
+          <Show when={step() === "review" && selectedCandidate()}>
+            <CandidateReview
+              candidate={selectedCandidate()!}
+              imageUrl={imageDataUrl()}
+              onConfirm={() => autoCreatePlant(selectedCandidate()!)}
+              onEdit={() => setStep("form")}
+              onBack={() => setStep("candidates")}
             />
           </Show>
 
@@ -701,6 +781,7 @@ const StepLine: Component<{ completed: boolean }> = (props) => (
 const CandidateSelection: Component<{
   candidates: PlantCandidate[];
   analysisNotes: string;
+  fallbackImageUrl?: string | null;
   onSelect: (candidate: PlantCandidate) => void;
   onSkip: () => void;
 }> = (props) => {
@@ -719,6 +800,7 @@ const CandidateSelection: Component<{
           {(candidate) => (
             <CandidateCard
               candidate={candidate}
+              fallbackImageUrl={props.fallbackImageUrl}
               onSelect={() => props.onSelect(candidate)}
             />
           )}
@@ -742,9 +824,16 @@ const CandidateSelection: Component<{
 
 const CandidateCard: Component<{
   candidate: PlantCandidate;
+  fallbackImageUrl?: string | null;
   onSelect: () => void;
 }> = (props) => {
+  const [expanded, setExpanded] = createSignal(false);
+  const [referenceImageFailed, setReferenceImageFailed] = createSignal(false);
   const confidencePercent = () => Math.round(props.candidate.confidence * 100);
+  const imageUrl = () =>
+    !referenceImageFailed() && props.candidate.reference_images[0]
+      ? props.candidate.reference_images[0]
+      : props.fallbackImageUrl;
   const confidenceColor = () => {
     if (props.candidate.confidence >= 0.8) return "text-green-700 bg-green-50";
     if (props.candidate.confidence >= 0.5)
@@ -753,15 +842,17 @@ const CandidateCard: Component<{
   };
 
   return (
-    <button
-      onClick={props.onSelect}
-      class="w-full bg-white rounded-xl border border-gray-200 shadow-sm hover:border-primary-300 hover:shadow-md transition-all duration-200 overflow-hidden text-left group"
-    >
-      <div class="flex gap-3 sm:gap-4 p-3 sm:p-4">
+    <article class="w-full bg-white rounded-xl border border-gray-200 shadow-sm hover:border-primary-300 hover:shadow-md transition-all duration-200 overflow-hidden text-left group">
+      <button
+        type="button"
+        onClick={() => setExpanded((value) => !value)}
+        aria-expanded={expanded()}
+        class="w-full flex gap-3 sm:gap-4 p-3 sm:p-4 text-left"
+      >
         {/* Reference image */}
         <div class="flex-shrink-0 w-20 h-20 sm:w-24 sm:h-24 rounded-lg overflow-hidden bg-gray-100">
           <Show
-            when={props.candidate.reference_images.length > 0}
+            when={imageUrl()}
             fallback={
               <div class="w-full h-full flex items-center justify-center text-gray-300">
                 <svg
@@ -781,10 +872,11 @@ const CandidateCard: Component<{
             }
           >
             <img
-              src={props.candidate.reference_images[0]}
+              src={imageUrl()!}
               alt={props.candidate.scientific_name}
               class="w-full h-full object-cover"
               loading="lazy"
+              onError={() => setReferenceImageFailed(true)}
             />
           </Show>
         </div>
@@ -831,7 +923,7 @@ const CandidateCard: Component<{
         {/* Chevron */}
         <div class="flex-shrink-0 self-center text-gray-300 group-hover:text-primary-400 transition-colors">
           <svg
-            class="h-5 w-5"
+            class={`h-5 w-5 transition-transform ${expanded() ? "rotate-90" : ""}`}
             fill="none"
             viewBox="0 0 24 24"
             stroke="currentColor"
@@ -844,8 +936,49 @@ const CandidateCard: Component<{
             />
           </svg>
         </div>
-      </div>
-    </button>
+      </button>
+
+      <Show when={expanded()}>
+        <div class="border-t border-gray-100 px-4 py-4 space-y-3">
+          <div>
+            <h4 class="text-xs font-semibold uppercase tracking-wide text-gray-500">
+              Why this match
+            </h4>
+            <p class="text-sm text-gray-700 mt-1">{props.candidate.reasoning}</p>
+          </div>
+          <div class="grid gap-2 sm:grid-cols-2">
+            <CandidateDetail
+              label="Light"
+              value={props.candidate.suggested_care.light_requirement}
+            />
+            <CandidateDetail
+              label="Watering"
+              value={
+                props.candidate.suggested_care.watering_interval_days
+                  ? `Every ${props.candidate.suggested_care.watering_interval_days} days`
+                  : null
+              }
+            />
+            <CandidateDetail
+              label="Humidity"
+              value={props.candidate.suggested_care.humidity_notes}
+            />
+            <CandidateDetail
+              label="Temperature"
+              value={props.candidate.suggested_care.temperature_notes}
+            />
+          </div>
+          <Show when={props.candidate.suggested_care.additional_notes}>
+            <p class="text-sm text-gray-600">
+              {props.candidate.suggested_care.additional_notes}
+            </p>
+          </Show>
+          <Button type="button" class="w-full" onClick={props.onSelect}>
+            Select this plant
+          </Button>
+        </div>
+      </Show>
+    </article>
   );
 };
 
@@ -854,6 +987,94 @@ const CareTag: Component<{ icon: string; text: string }> = (props) => (
     <span>{props.icon}</span>
     <span class="truncate max-w-[8rem]">{props.text}</span>
   </span>
+);
+
+const CandidateDetail: Component<{
+  label: string;
+  value?: string | null;
+}> = (props) => (
+  <Show when={props.value}>
+    <div class="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2">
+      <p class="text-xs font-medium text-gray-500">{props.label}</p>
+      <p class="text-sm text-gray-800 mt-0.5">{props.value}</p>
+    </div>
+  </Show>
+);
+
+const CandidateReview: Component<{
+  candidate: PlantCandidate;
+  imageUrl?: string | null;
+  onConfirm: () => void;
+  onEdit: () => void;
+  onBack: () => void;
+}> = (props) => (
+  <div class="max-w-xl mx-auto bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
+    <Show when={props.imageUrl}>
+      <img
+        src={props.imageUrl!}
+        alt="Your plant"
+        class="w-full h-56 object-cover"
+      />
+    </Show>
+    <div class="p-5 space-y-4">
+      <div>
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-semibold text-gray-900">
+              {props.candidate.common_name || props.candidate.genus}
+            </h2>
+            <p class="text-sm text-gray-500 italic">
+              {props.candidate.scientific_name}
+            </p>
+          </div>
+          <span class="text-xs font-bold text-green-700 bg-green-50 px-2 py-1 rounded-full">
+            {Math.round(props.candidate.confidence * 100)}% match
+          </span>
+        </div>
+        <p class="text-sm text-gray-600 mt-3">{props.candidate.reasoning}</p>
+      </div>
+      <div class="grid gap-2 sm:grid-cols-2">
+        <CandidateDetail
+          label="Light"
+          value={props.candidate.suggested_care.light_requirement}
+        />
+        <CandidateDetail
+          label="Watering"
+          value={
+            props.candidate.suggested_care.watering_interval_days
+              ? `Every ${props.candidate.suggested_care.watering_interval_days} days`
+              : null
+          }
+        />
+        <CandidateDetail
+          label="Humidity"
+          value={props.candidate.suggested_care.humidity_notes}
+        />
+        <CandidateDetail
+          label="Temperature"
+          value={props.candidate.suggested_care.temperature_notes}
+        />
+      </div>
+      <Button type="button" class="w-full" onClick={props.onConfirm}>
+        Everything looks good
+      </Button>
+      <Button
+        type="button"
+        variant="outline"
+        class="w-full"
+        onClick={props.onEdit}
+      >
+        Edit details
+      </Button>
+      <button
+        type="button"
+        onClick={props.onBack}
+        class="w-full text-sm text-gray-500 hover:text-gray-700 underline"
+      >
+        Choose a different match
+      </button>
+    </div>
+  </div>
 );
 
 // ─── Pre-filled Plant Form Wrapper ────────────────────────────────────────────
@@ -896,7 +1117,8 @@ const PlantFormWithPreFill: Component<{
             </p>
             <Show when={props.candidate!.suggested_care.light_requirement}>
               <p class="text-xs text-primary-600 mt-1">
-                \u2600\uFE0F {props.candidate!.suggested_care.light_requirement}
+                {"\u2600\uFE0F"}{" "}
+                {props.candidate!.suggested_care.light_requirement}
                 <Show when={props.candidate!.suggested_care.humidity_notes}>
                   {" "}
                   &bull; {props.candidate!.suggested_care.humidity_notes}

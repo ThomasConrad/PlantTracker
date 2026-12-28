@@ -1,6 +1,7 @@
 import { Component, Show, For } from "solid-js";
 import type { Plant } from "@/types";
 import type { components } from "@/types/api-generated";
+import { getActivityTitle } from "@/utils/activityPresentation";
 
 type TrackingEntry = components["schemas"]["TrackingEntry"];
 
@@ -146,21 +147,6 @@ export const DayActivitiesModal: Component<DayActivitiesModalProps> = (
     }
   };
 
-  const getActivityTypeLabel = (type: string) => {
-    switch (type) {
-      case "care":
-        return "Care";
-      case "measurement":
-        return "Measurement";
-      case "note":
-        return "Note";
-      case "photo":
-        return "Photo";
-      default:
-        return type;
-    }
-  };
-
   const handleBackdropClick = (e: MouseEvent) => {
     if (e.target === e.currentTarget) {
       props.onClose();
@@ -255,8 +241,8 @@ export const DayActivitiesModal: Component<DayActivitiesModalProps> = (
                         <div class="flex items-center space-x-2">
                           <h3 class="text-sm font-medium text-gray-900">
                             {event.entry
-                              ? getActivityTypeLabel(deriveEntryType(event.entry))
-                              : "Scheduled"}
+                              ? getActivityTitle(event.entry, event.plant)
+                              : event.title}
                           </h3>
                           <span class="text-sm text-gray-500">•</span>
                           <span class="text-sm font-medium text-blue-600">

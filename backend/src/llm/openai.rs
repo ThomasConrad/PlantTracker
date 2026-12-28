@@ -6,7 +6,12 @@ use serde_json::json;
 use std::time::Duration;
 use tracing::error;
 
-use super::{coach_response_schema, ChatMessage, CoachResponse, ContentPart, PlantCoach};
+use super::{
+    coach_response_schema, ChatMessage, CoachResponse, ContentPart, PlantCoach, ToolCall,
+    ToolDefinition, ToolExecutionResult, ToolExecutor,
+};
+
+const MAX_TOOL_CALL_ROUNDS: usize = 5;
 
 pub struct OpenAICoach {
     client: Client,
@@ -62,12 +67,33 @@ struct OpenAIRequest {
     response_format: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<OpenAITool>>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct OpenAIMessage {
     role: String,
-    content: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<OpenAIResponseToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct OpenAITool {
+    #[serde(rename = "type")]
+    tool_type: String,
+    function: OpenAIToolFunction,
+}
+
+#[derive(Clone, Serialize)]
+struct OpenAIToolFunction {
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +109,22 @@ struct OpenAIChoice {
 #[derive(Deserialize)]
 struct OpenAIResponseMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAIResponseToolCall>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct OpenAIResponseToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    tool_type: String,
+    function: OpenAIResponseToolFunction,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct OpenAIResponseToolFunction {
+    name: String,
+    arguments: String,
 }
 
 #[derive(Deserialize)]
@@ -115,25 +157,65 @@ fn convert_messages(messages: Vec<ChatMessage>) -> Vec<OpenAIMessage> {
             };
             OpenAIMessage {
                 role: msg.role,
-                content,
+                content: Some(content),
+                tool_calls: None,
+                tool_call_id: None,
             }
         })
         .collect()
 }
 
+fn convert_tools(tools: Vec<ToolDefinition>) -> Vec<OpenAITool> {
+    tools
+        .into_iter()
+        .map(|tool| OpenAITool {
+            tool_type: "function".to_string(),
+            function: OpenAIToolFunction {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters,
+            },
+        })
+        .collect()
+}
+
+fn coach_response_format() -> serde_json::Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "coach_response",
+            "strict": false,
+            "schema": coach_response_schema()
+        }
+    })
+}
+
+fn parse_coach_response(content: &str) -> Result<CoachResponse> {
+    let content_trimmed = content.trim();
+    let content_trimmed = content_trimmed
+        .strip_prefix("```json")
+        .or_else(|| content_trimmed.strip_prefix("```"))
+        .unwrap_or(content_trimmed);
+    let content_trimmed = content_trimmed
+        .strip_suffix("```")
+        .unwrap_or(content_trimmed)
+        .trim();
+
+    serde_json::from_str(content_trimmed).map_err(|e| {
+        error!(
+            "Failed to parse coach response. Error: {}. Raw content ({} bytes): {}",
+            e,
+            content.len(),
+            &content[..content.len().min(500)]
+        );
+        anyhow::anyhow!("Failed to parse coach response JSON: {e}")
+    })
+}
+
 #[async_trait::async_trait]
 impl PlantCoach for OpenAICoach {
     async fn chat(&self, messages: Vec<ChatMessage>) -> Result<CoachResponse> {
-        let schema = coach_response_schema();
-
-        let response_format = json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": "coach_response",
-                "strict": false,
-                "schema": schema
-            }
-        });
+        let response_format = coach_response_format();
 
         let openai_messages = convert_messages(messages);
 
@@ -142,6 +224,7 @@ impl PlantCoach for OpenAICoach {
             messages: openai_messages,
             response_format: Some(response_format),
             stream: None,
+            tools: None,
         };
 
         let response = self
@@ -172,26 +255,7 @@ impl PlantCoach for OpenAICoach {
             .and_then(|c| c.message.content)
             .context("No content in OpenAI response")?;
 
-        // Strip markdown code fences if model wrapped response
-        let content_trimmed = content.trim();
-        let content_trimmed = content_trimmed
-            .strip_prefix("```json")
-            .or_else(|| content_trimmed.strip_prefix("```"))
-            .unwrap_or(content_trimmed);
-        let content_trimmed = content_trimmed
-            .strip_suffix("```")
-            .unwrap_or(content_trimmed)
-            .trim();
-
-        let coach_response: CoachResponse = serde_json::from_str(content_trimmed).map_err(|e| {
-            error!(
-                "Failed to parse coach response. Error: {}. Raw content ({} bytes): {}",
-                e,
-                content.len(),
-                &content[..content.len().min(500)]
-            );
-            anyhow::anyhow!("Failed to parse coach response JSON: {e}")
-        })?;
+        let coach_response = parse_coach_response(&content)?;
 
         Ok(coach_response)
     }
@@ -219,6 +283,7 @@ impl PlantCoach for OpenAICoach {
             messages: openai_messages,
             response_format,
             stream: None,
+            tools: None,
         };
 
         let response = self
@@ -265,16 +330,7 @@ impl PlantCoach for OpenAICoach {
         messages: Vec<ChatMessage>,
         tx: tokio::sync::mpsc::Sender<String>,
     ) -> Result<CoachResponse> {
-        let schema = coach_response_schema();
-
-        let response_format = json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": "coach_response",
-                "strict": false,
-                "schema": schema
-            }
-        });
+        let response_format = coach_response_format();
 
         let openai_messages = convert_messages(messages);
 
@@ -283,6 +339,7 @@ impl PlantCoach for OpenAICoach {
             messages: openai_messages,
             response_format: Some(response_format),
             stream: Some(true),
+            tools: None,
         };
 
         let response = self
@@ -352,17 +409,124 @@ impl PlantCoach for OpenAICoach {
             .unwrap_or(content);
         let content = content.strip_suffix("```").unwrap_or(content).trim();
 
-        let coach_response: CoachResponse = serde_json::from_str(content).map_err(|e| {
-            error!(
-                "Failed to parse streamed coach response. Error: {}. Raw content ({} bytes): {}",
-                e,
-                content.len(),
-                &content[..content.len().min(500)]
-            );
-            anyhow::anyhow!("Failed to parse streamed coach response JSON: {e}")
-        })?;
+        let coach_response = parse_coach_response(content)?;
 
         Ok(coach_response)
+    }
+
+    async fn chat_with_tools(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        executor: &(dyn ToolExecutor + Send + Sync),
+    ) -> Result<CoachResponse> {
+        let response_format = coach_response_format();
+        let tools = convert_tools(tools);
+        let mut openai_messages = convert_messages(messages);
+
+        for _ in 0..MAX_TOOL_CALL_ROUNDS {
+            let request = OpenAIRequest {
+                model: self.model.clone(),
+                messages: openai_messages.clone(),
+                response_format: Some(response_format.clone()),
+                stream: None,
+                tools: Some(tools.clone()),
+            };
+
+            let response = self
+                .client
+                .post(self.build_url())
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .json(&request)
+                .send()
+                .await
+                .context("Failed to send request to LLM provider")?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                error!("OpenAI tool API error: status={}, body={}", status, body);
+                anyhow::bail!("OpenAI API returned status {}: {}", status, body);
+            }
+
+            let openai_response: OpenAIResponse = response
+                .json()
+                .await
+                .context("Failed to parse OpenAI tool response")?;
+            let message = openai_response
+                .choices
+                .into_iter()
+                .next()
+                .map(|c| c.message)
+                .context("No message in OpenAI response")?;
+
+            if message.tool_calls.is_empty() {
+                let content = message.content.context("No content in OpenAI response")?;
+                return parse_coach_response(&content);
+            }
+
+            openai_messages.push(OpenAIMessage {
+                role: "assistant".to_string(),
+                content: message.content.map(serde_json::Value::String),
+                tool_calls: Some(message.tool_calls.clone()),
+                tool_call_id: None,
+            });
+
+            for tool_call in message.tool_calls {
+                let arguments = serde_json::from_str(&tool_call.function.arguments)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let result = executor
+                    .execute_tool(ToolCall {
+                        id: tool_call.id.clone(),
+                        name: tool_call.function.name,
+                        arguments,
+                    })
+                    .await
+                    .unwrap_or_else(|e| ToolExecutionResult {
+                        output: format!("Tool error: {e}"),
+                        image_url: None,
+                    });
+
+                openai_messages.push(OpenAIMessage {
+                    role: "tool".to_string(),
+                    content: Some(serde_json::Value::String(result.output.clone())),
+                    tool_calls: None,
+                    tool_call_id: Some(tool_call.id),
+                });
+
+                if let Some(image_url) = result.image_url {
+                    openai_messages.push(OpenAIMessage {
+                        role: "user".to_string(),
+                        content: Some(serde_json::json!([
+                            {
+                                "type": "text",
+                                "text": "Image returned by the previous tool call. Analyze it if relevant, then answer using the required coach JSON format."
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": { "url": image_url }
+                            }
+                        ])),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+            }
+        }
+
+        anyhow::bail!("Tool call loop exceeded maximum rounds");
+    }
+
+    async fn stream_chat_with_tools(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        executor: &(dyn ToolExecutor + Send + Sync),
+        tx: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<CoachResponse> {
+        let response = self.chat_with_tools(messages, tools, executor).await?;
+        let _ = tx.send(response.text.clone()).await;
+        Ok(response)
     }
 }
 

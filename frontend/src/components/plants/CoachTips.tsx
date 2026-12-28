@@ -11,6 +11,7 @@ const SUGGESTION_ICONS: Record<string, string> = {
   care_action: "💧",
   photo_request: "📷",
   species_correction: "🔬",
+  update_attribute: "📝",
 };
 
 export const CoachTips: Component = () => {

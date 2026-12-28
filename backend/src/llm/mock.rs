@@ -5,7 +5,8 @@
 use anyhow::Result;
 
 use super::{
-    ChatMessage, CoachResponse, CoachSuggestionOutput, ContentPart, ExtractedFactOutput, PlantCoach,
+    ChatMessage, CoachResponse, CoachSuggestionOutput, ContentPart, ExtractedFactOutput,
+    InputRequestOutput, PlantCoach,
 };
 
 /// A mock coach that returns predictable suggestions based on message keywords.
@@ -13,8 +14,8 @@ use super::{
 /// Keywords in the last user message trigger specific suggestions:
 /// - "schedule" → schedule_change suggestion (Water → 5 days)
 /// - "new task" → new_task suggestion (Misting)
-/// - "action" → care_action suggestion (Water)
-/// - "photo" → photo_request suggestion
+/// - "action" → one-off care_action suggestion (Water), which handlers must discard
+/// - "photo" → photo input request
 /// - anything else → text-only response with no suggestions
 ///
 /// If the last user message includes an image, the response acknowledges it
@@ -81,11 +82,14 @@ impl PlantCoach for MockCoach {
             });
         }
 
+        let mut input_requests = Vec::new();
         if lower.contains("photo") {
-            suggestions.push(CoachSuggestionOutput {
-                suggestion_type: "photo_request".to_string(),
-                description: "Can you take a photo of the leaves?".to_string(),
-                payload: serde_json::json!({}),
+            input_requests.push(InputRequestOutput {
+                template: "photo".to_string(),
+                params: serde_json::json!({
+                    "label": "Can you take a photo of the leaves?",
+                    "key": "leaves"
+                }),
             });
         }
 
@@ -132,7 +136,7 @@ impl PlantCoach for MockCoach {
         Ok(CoachResponse {
             text,
             suggestions,
-            input_requests: vec![],
+            input_requests,
             extracted_facts,
         })
     }

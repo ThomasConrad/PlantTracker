@@ -126,14 +126,8 @@ impl PlantAttributeRow {
             category: self.category,
             source: self.source.parse().unwrap_or(AttributeSource::User),
             sort_order: self.sort_order as i32,
-            created_at: self
-                .created_at
-                .parse::<DateTime<Utc>>()
-                .unwrap_or_default(),
-            updated_at: self
-                .updated_at
-                .parse::<DateTime<Utc>>()
-                .unwrap_or_default(),
+            created_at: self.created_at.parse::<DateTime<Utc>>().unwrap_or_default(),
+            updated_at: self.updated_at.parse::<DateTime<Utc>>().unwrap_or_default(),
         }
     }
 }

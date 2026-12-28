@@ -21,11 +21,11 @@ use crate::utils::errors::{AppError, Result};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
-            "/plants/:plant_id/attributes",
+            "/:plant_id/attributes",
             get(list_attributes).post(create_attribute),
         )
         .route(
-            "/plants/:plant_id/attributes/:attribute_id",
+            "/:plant_id/attributes/:attribute_id",
             put(update_attribute).delete(delete_attribute),
         )
 }

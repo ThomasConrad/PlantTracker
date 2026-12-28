@@ -8,15 +8,20 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use chrono::Utc;
 use futures_util::stream::Stream;
 use std::convert::Infallible;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::database::coach as db_coach;
+use crate::database::photos as db_photos;
 use crate::database::plants as db_plants;
 use crate::extractors::AuthenticatedUser;
-use crate::llm::{ChatMessage, ContentPart};
+use crate::llm::{
+    ChatMessage, ContentPart, ToolCall, ToolDefinition, ToolExecutionResult, ToolExecutor,
+};
 use crate::middleware::validation::ValidatedJson;
 use crate::models::coach::*;
 use crate::utils::errors::{AppError, Result};
@@ -28,6 +33,10 @@ pub fn routes() -> Router<AppState> {
             get(get_messages).post(send_message),
         )
         .route("/plants/:plant_id/messages/stream", post(stream_message))
+        .route(
+            "/plants/:plant_id/messages/:message_id/rewind",
+            post(rewind_conversation),
+        )
         .route("/plants/:plant_id/suggestions", get(get_plant_suggestions))
         .route("/suggestions/pending", get(get_all_pending_suggestions))
         .route(
@@ -38,6 +47,255 @@ pub fn routes() -> Router<AppState> {
             "/suggestions/:suggestion_id/dismiss",
             post(dismiss_suggestion),
         )
+}
+
+async fn build_photo_context(
+    pool: &crate::database::DatabasePool,
+    plant_id: &Uuid,
+    user_id: &str,
+) -> Result<String> {
+    let photos_response = db_photos::get_photos_for_plant_paginated(
+        pool,
+        plant_id,
+        user_id,
+        Some(5),
+        None,
+        Some(true),
+    )
+    .await?;
+
+    if photos_response.photos.is_empty() {
+        return Ok(
+            "\n\nPHOTO CONTEXT:\nNo saved photos are available for this plant.\n".to_string(),
+        );
+    }
+
+    let now = Utc::now();
+    let latest = &photos_response.photos[0];
+    let latest_age_days = (now - latest.created_at).num_days().max(0);
+
+    let photo_lines = photos_response
+        .photos
+        .iter()
+        .map(|photo| {
+            let age_days = (now - photo.created_at).num_days().max(0);
+            format!(
+                "  - {} | {}d old | {} | {}x{}",
+                photo.created_at.format("%Y-%m-%d"),
+                age_days,
+                photo.original_filename,
+                photo.width.unwrap_or_default(),
+                photo.height.unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let attachment_note = if latest_age_days <= 14 {
+        format!(
+            "The newest saved photo is recent ({} days old). Do not ask for another general plant photo unless a more specific close-up or newer evidence is necessary.",
+            latest_age_days
+        )
+    } else {
+        format!(
+            "The newest saved photo is {} days old. Ask for a new photo only if current visual evidence is necessary for the user's question.",
+            latest_age_days
+        )
+    };
+
+    Ok(format!(
+        "\n\nPHOTO CONTEXT:\nTotal saved photos: {}\nRecent photos newest first:\n{}\n{}\n",
+        photos_response.total, photo_lines, attachment_note
+    ))
+}
+
+fn coach_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "list_saved_photos".to_string(),
+            description: "List saved plant photos with ids, dates, age, filenames, and dimensions. Use before deciding whether a new photo is needed.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "inspect_saved_photo".to_string(),
+            description: "Fetch one saved plant photo for visual analysis. Use only when visual inspection is actually needed; prefer photo_id from PHOTO CONTEXT or list_saved_photos, or omit photo_id to inspect the newest saved photo.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "photo_id": {
+                        "type": "string",
+                        "description": "Optional saved photo UUID. If omitted, the newest saved photo is returned."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "get_recent_care_history".to_string(),
+            description: "Get recent tracking entries: completed care tasks, measurements, notes, and attached photo ids. Use before changing schedules or diagnosing watering/fertilizing patterns.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "get_care_schedule".to_string(),
+            description: "Get current recurring/manual care tasks, due status, intervals, and last performed dates. Use before suggesting schedule changes or new recurring tasks.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+struct CoachToolExecutor {
+    pool: crate::database::DatabasePool,
+    plant_id: Uuid,
+    user_id: String,
+}
+
+impl CoachToolExecutor {
+    async fn list_saved_photos(&self, limit: i64) -> anyhow::Result<ToolExecutionResult> {
+        let photos = db_photos::get_photos_for_plant_paginated(
+            &self.pool,
+            &self.plant_id,
+            &self.user_id,
+            Some(limit),
+            None,
+            Some(true),
+        )
+        .await?;
+
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string(&photos)?,
+            image_url: None,
+        })
+    }
+
+    async fn inspect_saved_photo(
+        &self,
+        photo_id: Option<String>,
+    ) -> anyhow::Result<ToolExecutionResult> {
+        let photos = db_photos::get_photos_for_plant_paginated(
+            &self.pool,
+            &self.plant_id,
+            &self.user_id,
+            Some(20),
+            None,
+            Some(true),
+        )
+        .await?;
+
+        let photo =
+            match photo_id {
+                Some(photo_id) => {
+                    let parsed = Uuid::parse_str(&photo_id)?;
+                    photos
+                        .photos
+                        .into_iter()
+                        .find(|photo| photo.id == parsed)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Photo {photo_id} was not found for this plant")
+                        })?
+                }
+                None => photos.photos.into_iter().next().ok_or_else(|| {
+                    anyhow::anyhow!("No saved photos are available for this plant")
+                })?,
+            };
+
+        let (photo_data, content_type) =
+            db_photos::get_photo_data(&self.pool, &self.plant_id, &photo.id, &self.user_id).await?;
+        let base64_data = BASE64.encode(&photo_data);
+        let image_url = format!("data:{};base64,{}", content_type, base64_data);
+
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string(&serde_json::json!({
+                "photo": photo,
+                "note": "Image data is attached in the follow-up message. Use it only for the current diagnosis and summarize visible evidence in the final answer."
+            }))?,
+            image_url: Some(image_url),
+        })
+    }
+
+    async fn get_recent_care_history(&self, limit: i64) -> anyhow::Result<ToolExecutionResult> {
+        let entries = crate::database::tracking::get_tracking_entries_for_plant_paginated(
+            &self.pool,
+            &self.plant_id,
+            &self.user_id,
+            limit,
+            0,
+            true,
+            None,
+        )
+        .await?;
+
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string(&entries)?,
+            image_url: None,
+        })
+    }
+
+    async fn get_care_schedule(&self) -> anyhow::Result<ToolExecutionResult> {
+        let schedule = crate::database::care_tasks::list_care_tasks_for_plant(
+            &self.pool,
+            &self.plant_id,
+            &self.user_id,
+            false,
+        )
+        .await?;
+
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string(&schedule)?,
+            image_url: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolExecutor for CoachToolExecutor {
+    async fn execute_tool(&self, call: ToolCall) -> anyhow::Result<ToolExecutionResult> {
+        match call.name.as_str() {
+            "list_saved_photos" => {
+                let limit = call
+                    .arguments
+                    .get("limit")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(10)
+                    .clamp(1, 20);
+                self.list_saved_photos(limit).await
+            }
+            "inspect_saved_photo" => {
+                let photo_id = call
+                    .arguments
+                    .get("photo_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                self.inspect_saved_photo(photo_id).await
+            }
+            "get_recent_care_history" => {
+                let limit = call
+                    .arguments
+                    .get("limit")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(20)
+                    .clamp(1, 50);
+                self.get_recent_care_history(limit).await
+            }
+            "get_care_schedule" => self.get_care_schedule().await,
+            other => anyhow::bail!("Unknown coach tool: {other}"),
+        }
+    }
 }
 
 #[utoipa::path(
@@ -102,7 +360,104 @@ pub async fn get_messages(
             })
             .collect();
 
-        let input_requests: Vec<InputRequest> = row.input_requests
+        let input_requests: Vec<InputRequest> = row
+            .input_requests
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        messages.push(CoachMessage {
+            id: row.id,
+            role: row.role,
+            content: row.content,
+            image_url: row.image_url,
+            suggestions,
+            input_requests,
+            created_at: row.created_at,
+        });
+    }
+
+    Ok(Json(CoachMessagesResponse {
+        conversation_id: conversation.id,
+        messages,
+    }))
+}
+
+/// Rewind a conversation: delete a message and everything after it.
+/// Used when the user wants to edit a previous message and re-send.
+#[utoipa::path(
+    post,
+    path = "/coach/plants/{plant_id}/messages/{message_id}/rewind",
+    responses(
+        (status = 200, description = "Conversation rewound", body = CoachMessagesResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 404, description = "Plant not found"),
+    ),
+    params(
+        ("plant_id" = Uuid, Path, description = "Plant ID"),
+        ("message_id" = String, Path, description = "Message ID to rewind from (this message and all after it are deleted)")
+    ),
+    security(
+        ("session" = [])
+    ),
+    tag = "coach"
+)]
+pub async fn rewind_conversation(
+    AuthenticatedUser(user): AuthenticatedUser,
+    State(app_state): State<AppState>,
+    Path((plant_id, message_id)): Path<(Uuid, String)>,
+) -> Result<Json<CoachMessagesResponse>> {
+    // Verify plant belongs to user
+    let plant = db_plants::get_plant_by_id(&app_state.pool, plant_id).await?;
+    if plant.user_id != user.id {
+        return Err(AppError::NotFound {
+            resource: format!("Plant with id {plant_id}"),
+        });
+    }
+
+    let conversation =
+        db_coach::get_or_create_conversation(&app_state.pool, &plant_id.to_string(), &user.id)
+            .await
+            .map_err(|e| AppError::Internal {
+                message: e.to_string(),
+            })?;
+
+    // Delete the target message and everything after it
+    db_coach::delete_messages_from(&app_state.pool, &conversation.id, &message_id)
+        .await
+        .map_err(|e| AppError::Internal {
+            message: e.to_string(),
+        })?;
+
+    // Return the remaining messages
+    let message_rows = db_coach::get_messages(&app_state.pool, &conversation.id)
+        .await
+        .map_err(|e| AppError::Internal {
+            message: e.to_string(),
+        })?;
+
+    let mut messages = Vec::new();
+    for row in message_rows {
+        let suggestion_rows = db_coach::get_suggestions_for_message(&app_state.pool, &row.id)
+            .await
+            .map_err(|e| AppError::Internal {
+                message: e.to_string(),
+            })?;
+
+        let suggestions = suggestion_rows
+            .into_iter()
+            .map(|s| CoachSuggestion {
+                id: s.id,
+                suggestion_type: s.suggestion_type,
+                description: s.description,
+                payload: serde_json::from_str(&s.payload).unwrap_or_default(),
+                status: s.status,
+                applied_at: s.applied_at,
+            })
+            .collect();
+
+        let input_requests: Vec<InputRequest> = row
+            .input_requests
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
@@ -193,14 +548,27 @@ pub async fn send_message(
         crate::database::memory::get_memory_context(&app_state.pool, &plant_id, &user.id)
             .await
             .unwrap_or_default();
-    let attributes_context =
-        crate::database::plant_attributes::get_attributes_context(&app_state.pool, &plant_id, &user.id)
+    let attributes_context = crate::database::plant_attributes::get_attributes_context(
+        &app_state.pool,
+        &plant_id,
+        &user.id,
+    )
+    .await
+    .unwrap_or_default();
+    let photo_context = build_photo_context(&app_state.pool, &plant_id, &user.id)
+        .await
+        .unwrap_or_default();
+    let health_context =
+        crate::handlers::memory::get_health_snapshot(&app_state.pool, &plant_id, &user.id)
             .await
+            .map(|health| crate::llm::build_health_context(&health))
             .unwrap_or_default();
     let system_prompt = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}{}",
         crate::llm::COACH_SYSTEM_PROMPT,
         crate::llm::build_plant_context(&plant),
+        health_context,
+        photo_context,
         attributes_context,
         memory_context
     );
@@ -247,9 +615,15 @@ pub async fn send_message(
         });
     }
 
+    let tool_executor = CoachToolExecutor {
+        pool: app_state.pool.clone(),
+        plant_id,
+        user_id: user.id.clone(),
+    };
+
     // Call the LLM
     let response = coach_ref
-        .chat(llm_messages)
+        .chat_with_tools(llm_messages, coach_tool_definitions(), &tool_executor)
         .await
         .map_err(|e| AppError::External {
             message: format!("AI coach error: {e}"),
@@ -295,9 +669,14 @@ pub async fn send_message(
         .await;
     }
 
-    // Insert suggestions
+    // Insert persistent suggestions. Diagnostic prompts belong in input_requests,
+    // not in accept/dismiss suggestion cards.
     let mut suggestions = Vec::new();
-    for s in &response.suggestions {
+    for s in response
+        .suggestions
+        .iter()
+        .filter(|s| is_persistent_suggestion(&s.suggestion_type))
+    {
         let row = db_coach::insert_suggestion(
             &app_state.pool,
             &assistant_msg.id,
@@ -337,10 +716,14 @@ pub async fn send_message(
         content: response.text,
         image_url: None,
         suggestions,
-        input_requests: response.input_requests.into_iter().map(|ir| InputRequest {
-            template: ir.template,
-            params: ir.params,
-        }).collect(),
+        input_requests: response
+            .input_requests
+            .into_iter()
+            .map(|ir| InputRequest {
+                template: ir.template,
+                params: ir.params,
+            })
+            .collect(),
         created_at: assistant_msg.created_at,
     };
 
@@ -849,14 +1232,27 @@ pub async fn stream_message(
         crate::database::memory::get_memory_context(&app_state.pool, &plant_id, &user.id)
             .await
             .unwrap_or_default();
-    let attributes_context =
-        crate::database::plant_attributes::get_attributes_context(&app_state.pool, &plant_id, &user.id)
+    let attributes_context = crate::database::plant_attributes::get_attributes_context(
+        &app_state.pool,
+        &plant_id,
+        &user.id,
+    )
+    .await
+    .unwrap_or_default();
+    let photo_context = build_photo_context(&app_state.pool, &plant_id, &user.id)
+        .await
+        .unwrap_or_default();
+    let health_context =
+        crate::handlers::memory::get_health_snapshot(&app_state.pool, &plant_id, &user.id)
             .await
+            .map(|health| crate::llm::build_health_context(&health))
             .unwrap_or_default();
     let system_prompt = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}{}",
         crate::llm::COACH_SYSTEM_PROMPT,
         crate::llm::build_plant_context(&plant),
+        health_context,
+        photo_context,
         attributes_context,
         memory_context
     );
@@ -903,6 +1299,12 @@ pub async fn stream_message(
     let conv_id = conversation.id.clone();
     let user_id = user.id.clone();
     let plant_name = plant.name.clone();
+    let tool_executor = CoachToolExecutor {
+        pool: app_state.pool.clone(),
+        plant_id,
+        user_id: user.id.clone(),
+    };
+    let tools = coach_tool_definitions();
 
     tokio::spawn(async move {
         // Token channel: provider sends text chunks here
@@ -918,7 +1320,9 @@ pub async fn stream_message(
             }
         });
 
-        let result = coach.stream_chat(llm_messages, token_tx).await;
+        let result = coach
+            .stream_chat_with_tools(llm_messages, tools, &tool_executor, token_tx)
+            .await;
         // Wait for all tokens to be forwarded before sending done/error
         forwarder.await.ok();
 
@@ -930,9 +1334,15 @@ pub async fn stream_message(
                 } else {
                     Some(serde_json::to_string(&response.input_requests).unwrap_or_default())
                 };
-                let assistant_msg =
-                    db_coach::insert_message(&pool, &conv_id, "assistant", &response.text, None, input_requests_json.as_deref())
-                        .await;
+                let assistant_msg = db_coach::insert_message(
+                    &pool,
+                    &conv_id,
+                    "assistant",
+                    &response.text,
+                    None,
+                    input_requests_json.as_deref(),
+                )
+                .await;
 
                 if let Ok(assistant_msg) = assistant_msg {
                     // Store extracted facts
@@ -956,9 +1366,14 @@ pub async fn stream_message(
                         .await;
                     }
 
-                    // Insert suggestions
+                    // Insert persistent suggestions. Diagnostic prompts belong in
+                    // input_requests, not in accept/dismiss suggestion cards.
                     let mut suggestions = Vec::new();
-                    for s in &response.suggestions {
+                    for s in response
+                        .suggestions
+                        .iter()
+                        .filter(|s| is_persistent_suggestion(&s.suggestion_type))
+                    {
                         if let Ok(row) = db_coach::insert_suggestion(
                             &pool,
                             &assistant_msg.id,
@@ -996,10 +1411,14 @@ pub async fn stream_message(
                         content: response.text,
                         image_url: None,
                         suggestions,
-                        input_requests: response.input_requests.into_iter().map(|ir| InputRequest {
-                            template: ir.template,
-                            params: ir.params,
-                        }).collect(),
+                        input_requests: response
+                            .input_requests
+                            .into_iter()
+                            .map(|ir| InputRequest {
+                                template: ir.template,
+                                params: ir.params,
+                            })
+                            .collect(),
                         created_at: assistant_msg.created_at,
                     };
                     let _ = event_tx.send(StreamEvent::Done(message)).await;
@@ -1046,8 +1465,15 @@ enum StreamEvent {
     Error(String),
 }
 
+fn is_persistent_suggestion(suggestion_type: &str) -> bool {
+    matches!(
+        suggestion_type,
+        "schedule_change" | "new_task" | "species_correction" | "update_attribute"
+    )
+}
+
 /// Fire-and-forget: send push notifications for new coach suggestions.
-/// Only sends for actionable suggestion types (schedule_change, care_action, new_task).
+/// Only sends for recurring schedule/task suggestions.
 fn notify_new_suggestions(
     pool: crate::database::DatabasePool,
     user_id: String,
@@ -1059,12 +1485,7 @@ fn notify_new_suggestions(
     // Only notify for actionable suggestions
     let actionable: Vec<CoachSuggestion> = suggestions
         .into_iter()
-        .filter(|s| {
-            matches!(
-                s.suggestion_type.as_str(),
-                "schedule_change" | "care_action" | "new_task"
-            )
-        })
+        .filter(|s| matches!(s.suggestion_type.as_str(), "schedule_change" | "new_task"))
         .collect();
 
     if actionable.is_empty() {

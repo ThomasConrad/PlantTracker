@@ -357,7 +357,7 @@ async fn test_sync_tasks_with_mock_google_api() {
     init_google_env();
     let mock_server = MockServer::start().await;
 
-    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", &mock_server.uri());
+    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", mock_server.uri());
 
     let ctx = TestCtx::new("mocksync@test.com").await;
     ctx.store_fake_token().await;
@@ -424,7 +424,7 @@ async fn test_poll_completions_with_mock_google_api() {
     init_google_env();
     let mock_server = MockServer::start().await;
 
-    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", &mock_server.uri());
+    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", mock_server.uri());
 
     let ctx = TestCtx::new("mockpoll@test.com").await;
     ctx.store_fake_token().await;
@@ -503,7 +503,7 @@ async fn test_poll_completions_task_still_pending() {
     init_google_env();
     let mock_server = MockServer::start().await;
 
-    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", &mock_server.uri());
+    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", mock_server.uri());
 
     let ctx = TestCtx::new("pending@test.com").await;
     ctx.store_fake_token().await;
@@ -565,7 +565,7 @@ async fn test_sync_creates_task_list_if_not_exists() {
     init_google_env();
     let mock_server = MockServer::start().await;
 
-    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", &mock_server.uri());
+    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", mock_server.uri());
 
     let ctx = TestCtx::new("newlist@test.com").await;
     ctx.store_fake_token().await;
@@ -623,7 +623,7 @@ async fn test_poll_handles_google_api_error_gracefully() {
     init_google_env();
     let mock_server = MockServer::start().await;
 
-    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", &mock_server.uri());
+    std::env::set_var("GOOGLE_TASKS_API_BASE_URL", mock_server.uri());
 
     let ctx = TestCtx::new("apierr@test.com").await;
     ctx.store_fake_token().await;

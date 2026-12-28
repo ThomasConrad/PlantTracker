@@ -429,11 +429,7 @@ mod tests {
         };
 
         let watering = enriched.suggested_watering_days().unwrap();
-        assert!(
-            watering >= 3 && watering <= 7,
-            "tropical plant: {}",
-            watering
-        );
+        assert!((3..=7).contains(&watering), "tropical plant: {}", watering);
 
         let fertilizing = enriched.suggested_fertilizing_days().unwrap();
         assert_eq!(fertilizing, 21);
@@ -484,7 +480,7 @@ mod tests {
         };
 
         let watering = enriched.suggested_watering_days().unwrap();
-        assert!(watering >= 14 && watering <= 21, "succulent: {}", watering);
+        assert!((14..=21).contains(&watering), "succulent: {}", watering);
 
         let fertilizing = enriched.suggested_fertilizing_days().unwrap();
         assert_eq!(fertilizing, 42);

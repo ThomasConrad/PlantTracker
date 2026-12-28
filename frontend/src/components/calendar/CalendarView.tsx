@@ -15,6 +15,7 @@ import type { components } from "@/types/api-generated";
 import { EventDetailModal } from "./EventDetailModal";
 import { DayActivitiesModal } from "./DayActivitiesModal";
 import { MobileDayEvents } from "./MobileDayEvents";
+import { getActivityTitle } from "@/utils/activityPresentation";
 import {
   makeTransformScheduler,
   VelocityTracker,
@@ -42,6 +43,7 @@ interface CalendarEvent {
   title: string;
   plant: Plant;
   entry: TrackingEntry | null;
+  careTaskId?: string;
   date: Date;
   type: "care" | "measurement" | "note" | "photo" | "scheduled";
 }
@@ -101,7 +103,6 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
       day.setDate(start.getDate() + i);
       days.push(day);
     }
-    selectedDate(); // force reactivity
     return days;
   });
 
@@ -243,9 +244,10 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
               if (nextDue >= todayStart) {
                 allEvents.push({
                   id: `sched-${task.id}-${nextDue.getTime()}`,
-                  title: `${task.icon || "🌱"} ${task.name} · ${plant.name}`,
+                  title: `${task.name} · ${plant.name}`,
                   plant,
                   entry: null,
+                  careTaskId: task.id,
                   date: new Date(nextDue),
                   type: "scheduled",
                 });
@@ -266,18 +268,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
   };
 
   const getEventTitle = (entry: TrackingEntry, plant: Plant) => {
-    switch (deriveEntryType(entry)) {
-      case "care":
-        return `✅ ${plant.name}`;
-      case "measurement":
-        return `📊 ${plant.name}`;
-      case "note":
-        return `📝 ${plant.name}`;
-      case "photo":
-        return `📷 ${plant.name}`;
-      default:
-        return plant.name;
-    }
+    return `${getActivityTitle(entry, plant)} · ${plant.name}`;
   };
 
   const getEventColor = (type: string) => {
@@ -507,11 +498,25 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
     container.addEventListener("touchend", onGridTouchEnd);
     container.addEventListener("touchcancel", onGridTouchCancel);
 
+    const gridResizeObserver = new ResizeObserver(() => {
+      if (!gridDragging && !gridAnimating) {
+        resetTrackPosition();
+      }
+    });
+    gridResizeObserver.observe(container);
+
     // ======== SLIDE-UP OVERLAY PANEL ========
     const HEADER_HEIGHT = 56; // px from top for full-open position
+    const visualViewportTop = () => window.visualViewport?.offsetTop ?? 0;
+    const visualViewportHeight = () =>
+      window.visualViewport?.height || window.innerHeight;
+    const visualViewportBottom = () =>
+      visualViewportTop() + visualViewportHeight();
+    const overlayHeight = () =>
+      Math.max(120, visualViewportBottom() - getFullTop());
+
     const scheduleOverlayY = makeTransformScheduler((y) => {
-      const viewportH = window.visualViewport?.height || window.innerHeight;
-      overlay.style.height = Math.max(120, viewportH - HEADER_HEIGHT) + "px";
+      overlay.style.height = overlayHeight() + "px";
       translateY(overlay, y);
     });
 
@@ -524,7 +529,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
     }
 
     function getFullTop() {
-      return HEADER_HEIGHT;
+      return visualViewportTop() + HEADER_HEIGHT;
     }
 
     function clampOverlayTop(y: number) {
@@ -534,8 +539,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
     function updateOverlayPosition() {
       const target = sheetOpen() ? getFullTop() : getMidTop();
       overlay.style.transition = SNAP_TRANSITION;
-      const viewportH = window.visualViewport?.height || window.innerHeight;
-      overlay.style.height = Math.max(120, viewportH - HEADER_HEIGHT) + "px";
+      overlay.style.height = overlayHeight() + "px";
       translateY(overlay, target);
     }
 
@@ -568,8 +572,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
         snapTo = currentTop < midPoint ? fullTop : midTop;
       }
 
-      const viewportH = window.visualViewport?.height || window.innerHeight;
-      overlay.style.height = Math.max(120, viewportH - HEADER_HEIGHT) + "px";
+      overlay.style.height = overlayHeight() + "px";
       translateY(overlay, snapTo);
       setSheetOpen(snapTo <= fullTop);
     }
@@ -641,10 +644,14 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
       if (!overlayDragging) return;
       overlayDragging = false;
       scheduleOverlayY.cancel();
-      const viewportH = window.visualViewport?.height || window.innerHeight;
-      overlay.style.height = Math.max(120, viewportH - HEADER_HEIGHT) + "px";
+      overlay.style.height = overlayHeight() + "px";
       translateY(overlay, overlayLatestTop);
       snapOverlay(overlayVelocity.velocity, overlayLatestTop);
+    };
+
+    const onViewportChange = () => {
+      overlay.style.height = overlayHeight() + "px";
+      translateY(overlay, clampOverlayTop(getLiveOverlayTop()));
     };
 
     overlay.addEventListener("touchstart", onOverlayTouchStart, {
@@ -655,6 +662,9 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
     });
     overlay.addEventListener("touchend", onOverlayTouchEnd);
     overlay.addEventListener("touchcancel", onOverlayTouchEnd);
+    window.addEventListener("resize", onViewportChange);
+    window.visualViewport?.addEventListener("resize", onViewportChange);
+    window.visualViewport?.addEventListener("scroll", onViewportChange);
 
     // Also allow dragging from the calendar grid area to move the overlay
     const onGridOverlayTouchStart = (e: TouchEvent) => {
@@ -686,8 +696,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
     // Initial position (no animation)
     requestAnimationFrame(() => {
       const midTop = getMidTop();
-      const viewportH = window.visualViewport?.height || window.innerHeight;
-      overlay.style.height = Math.max(120, viewportH - HEADER_HEIGHT) + "px";
+      overlay.style.height = overlayHeight() + "px";
       translateY(overlay, midTop);
       // Enable transitions after initial paint
       requestAnimationFrame(() => {
@@ -704,10 +713,14 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
       container.removeEventListener("touchmove", onGridTouchMove);
       container.removeEventListener("touchend", onGridTouchEnd);
       container.removeEventListener("touchcancel", onGridTouchCancel);
+      gridResizeObserver.disconnect();
       overlay.removeEventListener("touchstart", onOverlayTouchStart);
       overlay.removeEventListener("touchmove", onOverlayTouchMove);
       overlay.removeEventListener("touchend", onOverlayTouchEnd);
       overlay.removeEventListener("touchcancel", onOverlayTouchEnd);
+      window.removeEventListener("resize", onViewportChange);
+      window.visualViewport?.removeEventListener("resize", onViewportChange);
+      window.visualViewport?.removeEventListener("scroll", onViewportChange);
       if (weekdaysEl) {
         weekdaysEl.removeEventListener("touchstart", onGridOverlayTouchStart);
         weekdaysEl.removeEventListener("touchmove", onOverlayTouchMove);
@@ -770,13 +783,15 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
       requestAnimationFrame(() => {
         if (overlayRef) {
           const HEADER_HEIGHT = 56;
+          const visualTop = window.visualViewport?.offsetTop ?? 0;
+          const visualHeight = window.visualViewport?.height || window.innerHeight;
+          const fullTop = visualTop + HEADER_HEIGHT;
           const target = sheetOpen()
-            ? HEADER_HEIGHT
+            ? fullTop
             : gridContainerRef!.getBoundingClientRect().bottom;
           overlayRef.style.transition = SNAP_TRANSITION;
-          const viewportH = window.visualViewport?.height || window.innerHeight;
           overlayRef.style.height =
-            Math.max(120, viewportH - HEADER_HEIGHT) + "px";
+            Math.max(120, visualTop + visualHeight - fullTop) + "px";
           translateY(overlayRef, target);
         }
       });
@@ -850,30 +865,31 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
           {(day) => {
             const isCurrentMonthDay = isCurrentMonthFn(day);
             const isTodayDay = isToday(day);
-            const isSelectedDay =
-              selectedDate()?.toDateString() === day.toDateString();
-            const activities = getActivityDots(day);
+            const isSelectedDay = createMemo(
+              () => selectedDate()?.toDateString() === day.toDateString(),
+            );
+            const activities = createMemo(() => getActivityDots(day));
 
             return (
               <button
-                class={`mc-day ${isSelectedDay ? "selected" : ""} ${isTodayDay && !isSelectedDay ? "today" : ""} ${!isCurrentMonthDay ? "muted" : ""}`}
+                class={`mc-day ${isSelectedDay() ? "selected" : ""} ${isTodayDay && !isSelectedDay() ? "today" : ""} ${!isCurrentMonthDay ? "muted" : ""}`}
                 onClick={() => handleDateClick(day)}
               >
                 <span class="mc-day-num">{day.getDate()}</span>
                 <span class="mc-dots">
-                  <Show when={activities.scheduled}>
+                  <Show when={activities().scheduled}>
                     <i class="mc-dot bg-green-500"></i>
                   </Show>
-                  <Show when={activities.care}>
+                  <Show when={activities().care}>
                     <i class="mc-dot bg-blue-500"></i>
                   </Show>
-                  <Show when={activities.measurement}>
+                  <Show when={activities().measurement}>
                     <i class="mc-dot bg-purple-500"></i>
                   </Show>
-                  <Show when={activities.note}>
+                  <Show when={activities().note}>
                     <i class="mc-dot bg-gray-400"></i>
                   </Show>
-                  <Show when={activities.photo}>
+                  <Show when={activities().photo}>
                     <i class="mc-dot bg-indigo-500"></i>
                   </Show>
                 </span>
@@ -938,6 +954,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
               <MobileDayEvents
                 selectedDate={selectedDate()!}
                 events={selectedDateEvents()}
+                getEventsForDate={getEventsForDate}
                 onEventClick={handleEventClick}
                 onDateChange={(date) => {
                   setSelectedDate(date);
@@ -1136,7 +1153,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
             >
               <For each={calendarDays()}>
                 {(day) => {
-                  const dayEvents = getEventsForDate(day);
+                  const dayEvents = createMemo(() => getEventsForDate(day));
                   const isCurrentMonthDay = isCurrentMonth(day);
                   const isTodayDay = isToday(day);
 
@@ -1154,7 +1171,7 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
                       </div>
 
                       <div class="space-y-1 overflow-hidden">
-                        <For each={dayEvents.slice(0, 3)}>
+                        <For each={dayEvents().slice(0, 3)}>
                           {(event) => (
                             <div
                               class={`calendar-event ${getEventColor(event.type)}`}
@@ -1168,9 +1185,9 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
                             </div>
                           )}
                         </For>
-                        <Show when={dayEvents.length > 3}>
+                        <Show when={dayEvents().length > 3}>
                           <div class="text-xs text-gray-500 pl-1 truncate">
-                            +{dayEvents.length - 3} more
+                            +{dayEvents().length - 3} more
                           </div>
                         </Show>
                       </div>
@@ -1194,6 +1211,98 @@ export const CalendarView: Component<CalendarViewProps> = (props) => {
           plant={selectedEvent()!.plant}
           entry={selectedEvent()!.entry!}
         />
+      </Show>
+
+      <Show
+        when={
+          showEventDetail() &&
+          selectedEvent()?.type === "scheduled" &&
+          selectedEvent()?.careTaskId
+        }
+      >
+        {(() => {
+          const event = selectedEvent()!;
+          const task = event.plant.careTasks.find(
+            (careTask) => careTask.id === event.careTaskId,
+          );
+
+          return (
+            <div
+              class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) {
+                  setShowEventDetail(false);
+                  setSelectedEvent(null);
+                }
+              }}
+            >
+              <div class="bg-white rounded-lg shadow-xl max-w-md w-full overflow-hidden">
+                <div class="flex items-center justify-between p-5 border-b border-gray-200">
+                  <div>
+                    <p class="text-xs font-medium uppercase tracking-wide text-green-700">
+                      Scheduled care
+                    </p>
+                    <h2 class="text-lg font-semibold text-gray-900">
+                      {task?.icon || "🌱"} {task?.name || event.title}
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    class="text-gray-400 hover:text-gray-600 p-2"
+                    aria-label="Close scheduled care details"
+                    onClick={() => {
+                      setShowEventDetail(false);
+                      setSelectedEvent(null);
+                    }}
+                  >
+                    <span aria-hidden="true" class="text-2xl leading-none">
+                      ×
+                    </span>
+                  </button>
+                </div>
+                <div class="p-5 space-y-4">
+                  <div>
+                    <p class="text-sm font-medium text-gray-900">
+                      {event.plant.name}
+                    </p>
+                    <p class="text-sm text-gray-500">{event.plant.genus}</p>
+                  </div>
+                  <div class="rounded-lg bg-green-50 border border-green-100 p-3">
+                    <p class="text-xs font-medium uppercase tracking-wide text-green-700">
+                      Due
+                    </p>
+                    <p class="text-sm text-green-900">
+                      {formatDateLabel(event.date)}
+                    </p>
+                  </div>
+                  <Show when={task?.intervalDays}>
+                    <p class="text-sm text-gray-600">
+                      Repeats every {task!.intervalDays} days
+                    </p>
+                  </Show>
+                  <Show when={task?.lastPerformed}>
+                    <p class="text-sm text-gray-600">
+                      Last completed{" "}
+                      {new Intl.DateTimeFormat("en-US", {
+                        month: "long",
+                        day: "numeric",
+                        year: "numeric",
+                      }).format(new Date(task!.lastPerformed!))}
+                    </p>
+                  </Show>
+                  <Show when={task?.notes}>
+                    <div>
+                      <p class="text-xs font-medium uppercase tracking-wide text-gray-500">
+                        Notes
+                      </p>
+                      <p class="text-sm text-gray-700 mt-1">{task!.notes}</p>
+                    </div>
+                  </Show>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </Show>
 
       {/* Day Activities Modal */}

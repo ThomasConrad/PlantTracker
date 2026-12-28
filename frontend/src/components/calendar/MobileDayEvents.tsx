@@ -1,15 +1,23 @@
-import { Component, Show, For, createMemo, onMount, onCleanup } from "solid-js";
+import {
+  Component,
+  For,
+  Show,
+  createMemo,
+  onCleanup,
+  onMount,
+} from "solid-js";
 import type { Plant } from "@/types";
 import type { components } from "@/types/api-generated";
 import {
-  makeTransformScheduler,
-  VelocityTracker,
-  translateX,
-  SNAP_TRANSITION,
   FLING_THRESHOLD,
+  SNAP_TRANSITION,
   SWIPE_FRACTION,
+  VelocityTracker,
   detectDirection,
+  makeTransformScheduler,
+  translateX,
 } from "@/utils/touch";
+import { getActivityTitle } from "@/utils/activityPresentation";
 
 type TrackingEntry = components["schemas"]["TrackingEntry"];
 
@@ -25,32 +33,43 @@ interface CalendarEvent {
 interface MobileDayEventsProps {
   selectedDate: Date;
   events: CalendarEvent[];
+  getEventsForDate: (date: Date) => CalendarEvent[];
   onEventClick: (event: CalendarEvent) => void;
   onDateChange: (date: Date) => void;
 }
 
-export const MobileDayEvents: Component<MobileDayEventsProps> = (props) => {
-  let scrollRef: HTMLDivElement | undefined;
+const getEventColor = (type: CalendarEvent["type"]) => {
+  switch (type) {
+    case "care":
+      return "mc-event-card-care";
+    case "scheduled":
+      return "mc-event-card-scheduled";
+    case "measurement":
+      return "mc-event-card-measurement";
+    case "photo":
+      return "mc-event-card-photo";
+    default:
+      return "mc-event-card-note";
+  }
+};
 
-  // Group events by 10-minute intervals
-  const eventsByTime = createMemo(() => {
-    const grouped: { [key: string]: CalendarEvent[] } = {};
+const getEventStatus = (event: CalendarEvent) =>
+  event.type === "scheduled" ? "Scheduled" : "Completed";
 
-    props.events.forEach((event) => {
-      const eventDate = event.entry
-        ? new Date(event.entry.timestamp)
-        : event.date;
-      const hours = eventDate.getHours();
-      const minutes = eventDate.getMinutes();
-      const roundedMinutes = Math.floor(minutes / 10) * 10;
-      const timeKey = `${hours.toString().padStart(2, "0")}:${roundedMinutes.toString().padStart(2, "0")}`;
+const groupEventsByTime = (events: CalendarEvent[]) => {
+  const grouped: Record<string, CalendarEvent[]> = {};
 
-      if (!grouped[timeKey]) grouped[timeKey] = [];
-      grouped[timeKey].push(event);
-    });
+  for (const event of events) {
+    const eventDate = event.entry ? new Date(event.entry.timestamp) : event.date;
+    const roundedMinutes = Math.floor(eventDate.getMinutes() / 10) * 10;
+    const time = `${eventDate.getHours().toString().padStart(2, "0")}:${roundedMinutes.toString().padStart(2, "0")}`;
+    grouped[time] ||= [];
+    grouped[time].push(event);
+  }
 
-    const sortedTimes = Object.keys(grouped).sort();
-    return sortedTimes.map((time) => ({
+  return Object.keys(grouped)
+    .sort()
+    .map((time) => ({
       time,
       events: grouped[time].sort((a, b) => {
         const aTime = a.entry
@@ -62,221 +81,21 @@ export const MobileDayEvents: Component<MobileDayEventsProps> = (props) => {
         return aTime - bTime;
       }),
     }));
-  });
+};
 
-  const getEventIcon = (type: string) => {
-    switch (type) {
-      case "care":
-        return "✅";
-      case "scheduled":
-        return "📅";
-      case "measurement":
-        return "📊";
-      case "note":
-        return "📝";
-      case "photo":
-        return "📷";
-      default:
-        return "📝";
-    }
-  };
-
-  const getEventColor = (type: string) => {
-    switch (type) {
-      case "care":
-        return "border-l-blue-500 bg-blue-50";
-      case "scheduled":
-        return "border-l-green-500 bg-green-50";
-      case "measurement":
-        return "border-l-purple-500 bg-purple-50";
-      case "note":
-        return "border-l-gray-500 bg-gray-50";
-      case "photo":
-        return "border-l-indigo-500 bg-indigo-50";
-      default:
-        return "border-l-gray-500 bg-gray-50";
-    }
-  };
-
-  // ---- 3-panel horizontal day swipe ----
-  onMount(() => {
-    if (!scrollRef) return;
-    const el = scrollRef;
-
-    const velocity = new VelocityTracker();
-    let tracking = false;
-    let direction: "horizontal" | "vertical" | null = null;
-    let startX = 0;
-    let startY = 0;
-    let currentX = 0;
-    let containerW = 0;
-    let track: HTMLDivElement | null = null;
-
-    const scheduleTrackX = makeTransformScheduler((x) => {
-      if (track) translateX(track, x);
-    });
-
-    function getAdjacentDate(offset: number): Date {
-      const d = new Date(props.selectedDate);
-      d.setDate(d.getDate() + offset);
-      return d;
-    }
-
-    function createSwipeTrack() {
-      removeSwipeTrack();
-      containerW = el.offsetWidth;
-      const scrollRect = el.getBoundingClientRect();
-
-      track = document.createElement("div");
-      track.className = "mc-agenda-track";
-      track.style.width = containerW * 3 + "px";
-      track.style.height = scrollRect.height + "px";
-      track.style.position = "fixed";
-      track.style.left = scrollRect.left + "px";
-      track.style.top = scrollRect.top + "px";
-      track.style.zIndex = "30";
-      track.style.overflow = "hidden";
-      translateX(track, -containerW);
-
-      // Create 3 panels (prev, current, next) with placeholder content
-      for (let i = -1; i <= 1; i++) {
-        const panel = document.createElement("div");
-        panel.className = "mc-agenda-panel";
-        panel.style.width = containerW + "px";
-        panel.innerHTML =
-          i === 0
-            ? el.innerHTML
-            : '<div class="p-3 text-center text-gray-400 text-sm">Loading...</div>';
-        track.appendChild(panel);
-      }
-
-      el.style.visibility = "hidden";
-      document.body.appendChild(track);
-    }
-
-    function removeSwipeTrack() {
-      if (track && track.parentNode) {
-        track.parentNode.removeChild(track);
-      }
-      track = null;
-      el.style.visibility = "";
-    }
-
-    const onTouchStart = (e: TouchEvent) => {
-      startX = e.touches[0].clientX;
-      startY = e.touches[0].clientY;
-      currentX = startX;
-      velocity.start(startX);
-      tracking = true;
-      direction = null;
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (!tracking) return;
-      const x = e.touches[0].clientX;
-      const y = e.touches[0].clientY;
-      const dx = x - startX;
-      const dy = y - startY;
-
-      if (!direction) {
-        direction = detectDirection(dx, dy, 10);
-      }
-
-      if (direction === "horizontal") {
-        e.preventDefault();
-        e.stopPropagation();
-        velocity.update(x);
-        currentX = x;
-
-        if (!track) {
-          createSwipeTrack();
-        }
-        if (track) {
-          (track as HTMLDivElement).style.transition = "none";
-          translateX(track, -containerW + dx);
-        }
-
-        if (track) {
-          scheduleTrackX(-containerW + dx);
-        }
-      }
-    };
-
-    const onTouchEnd = () => {
-      if (!tracking) return;
-      tracking = false;
-      if (direction !== "horizontal" || !track) {
-        direction = null;
-        return;
-      }
-
-      const dx = currentX - startX;
-      const v = velocity.velocity;
-
-      let swipeDir: -1 | 0 | 1 = 0;
-      if (v > FLING_THRESHOLD || dx > containerW * SWIPE_FRACTION)
-        swipeDir = -1; // prev day
-      else if (v < -FLING_THRESHOLD || dx < -containerW * SWIPE_FRACTION)
-        swipeDir = 1; // next day
-
-      const targetX = -containerW + -swipeDir * containerW;
-      track.style.transition = SNAP_TRANSITION;
-      translateX(track, targetX);
-
-      if (swipeDir !== 0) {
-        // Commit day change after animation starts
-        const newDate = getAdjacentDate(swipeDir);
-        const animTrack = track;
-        track = null;
-        el.style.visibility = "";
-
-        const cleanup = () => {
-          animTrack.removeEventListener("transitionend", cleanup);
-          if (animTrack.parentNode) animTrack.parentNode.removeChild(animTrack);
-        };
-        animTrack.addEventListener("transitionend", cleanup);
-        setTimeout(cleanup, 400);
-
-        props.onDateChange(newDate);
-      } else {
-        // Snap back
-        const snapTrack = track;
-        const cleanup = () => {
-          snapTrack.removeEventListener("transitionend", cleanup);
-          removeSwipeTrack();
-        };
-        snapTrack.addEventListener("transitionend", cleanup);
-        setTimeout(cleanup, 400);
-      }
-
-      direction = null;
-    };
-
-    const onTouchCancel = () => {
-      tracking = false;
-      direction = null;
-      scheduleTrackX.cancel();
-      removeSwipeTrack();
-    };
-
-    el.addEventListener("touchstart", onTouchStart, { passive: true });
-    el.addEventListener("touchmove", onTouchMove, { passive: false });
-    el.addEventListener("touchend", onTouchEnd);
-    el.addEventListener("touchcancel", onTouchCancel);
-
-    onCleanup(() => {
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("touchend", onTouchEnd);
-      el.removeEventListener("touchcancel", onTouchCancel);
-      removeSwipeTrack();
-    });
-  });
+const AgendaPanel: Component<{
+  date: Date;
+  getEventsForDate: (date: Date) => CalendarEvent[];
+  onEventClick: (event: CalendarEvent) => void;
+}> = (props) => {
+  const groupedEvents = createMemo(() =>
+    groupEventsByTime(props.getEventsForDate(props.date)),
+  );
 
   return (
-    <div class="mc-agenda-scroll" ref={scrollRef}>
+    <div class="mc-agenda-panel">
       <Show
-        when={props.events.length > 0}
+        when={groupedEvents().length > 0}
         fallback={
           <div class="mc-empty">
             <div class="mc-empty-title">No activities</div>
@@ -287,7 +106,7 @@ export const MobileDayEvents: Component<MobileDayEventsProps> = (props) => {
         }
       >
         <div class="mc-agenda-content">
-          <For each={eventsByTime()}>
+          <For each={groupedEvents()}>
             {({ time, events }) => (
               <div class="mc-agenda-hour">
                 <div class="mc-agenda-tick">
@@ -297,27 +116,24 @@ export const MobileDayEvents: Component<MobileDayEventsProps> = (props) => {
 
                 <For each={events}>
                   {(event) => (
-                    <div
-                      class={`mc-event-card border-l-4 ${getEventColor(event.type)}`}
+                    <button
+                      type="button"
+                      class={`mc-event-card ${getEventColor(event.type)}`}
                       onClick={() => props.onEventClick(event)}
                     >
-                      <div class="mc-event-icon">
-                        {getEventIcon(event.type)}
-                      </div>
+                      <span class="mc-event-marker" aria-hidden="true"></span>
                       <div class="mc-event-info">
-                        <div class="mc-event-title">{event.plant.name}</div>
+                        <div class="mc-event-title">
+                          {event.entry
+                            ? getActivityTitle(event.entry, event.plant)
+                            : event.title}
+                        </div>
                         <div class="mc-event-subtitle">
-                          {event.type === "scheduled"
-                            ? "Scheduled"
-                            : event.type === "measurement"
-                              ? "Measurement"
-                              : event.type}
-                          <Show
-                            when={
-                              event.entry?.measurements &&
-                              event.entry.measurements.length > 0
-                            }
-                          >
+                          <span>{event.plant.name}</span>
+                          <span class="mc-event-status">
+                            {getEventStatus(event)}
+                          </span>
+                          <Show when={event.entry?.measurements?.length}>
                             <span class="font-medium ml-1">
                               {String(event.entry!.measurements![0].value)}
                             </span>
@@ -344,7 +160,7 @@ export const MobileDayEvents: Component<MobileDayEventsProps> = (props) => {
                           />
                         </svg>
                       </div>
-                    </div>
+                    </button>
                   )}
                 </For>
               </div>
@@ -352,6 +168,181 @@ export const MobileDayEvents: Component<MobileDayEventsProps> = (props) => {
           </For>
         </div>
       </Show>
+    </div>
+  );
+};
+
+export const MobileDayEvents: Component<MobileDayEventsProps> = (props) => {
+  let scrollRef: HTMLDivElement | undefined;
+  let trackRef: HTMLDivElement | undefined;
+
+  const adjacentDate = (offset: number) => {
+    const date = new Date(props.selectedDate);
+    date.setDate(date.getDate() + offset);
+    return date;
+  };
+
+  const panelDates = createMemo(() => [
+    adjacentDate(-1),
+    adjacentDate(0),
+    adjacentDate(1),
+  ]);
+
+  onMount(() => {
+    if (!scrollRef || !trackRef) return;
+    const scroll = scrollRef;
+    const track = trackRef;
+    const velocity = new VelocityTracker();
+    const scheduleTrackX = makeTransformScheduler((x) => translateX(track, x));
+
+    let width = scroll.offsetWidth;
+    let tracking = false;
+    let dragging = false;
+    let animating = false;
+    let pendingDirection: -1 | 0 | 1 = 0;
+    let direction: "horizontal" | "vertical" | null = null;
+    let startX = 0;
+    let startY = 0;
+    let currentX = 0;
+    let transitionTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const sizePanels = () => {
+      width = scroll.offsetWidth;
+      track.style.width = `${width * 3}px`;
+      for (const panel of track.children) {
+        (panel as HTMLElement).style.width = `${width}px`;
+      }
+    };
+
+    const centerTrack = () => {
+      sizePanels();
+      track.style.transition = "none";
+      translateX(track, -width);
+    };
+
+    const clearTransition = () => {
+      if (transitionTimer) clearTimeout(transitionTimer);
+      transitionTimer = undefined;
+      track.removeEventListener("transitionend", finishTransition);
+    };
+
+    const commitPendingSwipe = () => {
+      if (!animating) return;
+      const swipeDirection = pendingDirection;
+      clearTransition();
+      animating = false;
+      pendingDirection = 0;
+      if (swipeDirection !== 0) {
+        props.onDateChange(adjacentDate(swipeDirection));
+      }
+      centerTrack();
+    };
+
+    function finishTransition() {
+      commitPendingSwipe();
+    }
+
+    const animateTo = (targetX: number, swipeDirection: -1 | 0 | 1) => {
+      clearTransition();
+      animating = true;
+      pendingDirection = swipeDirection;
+      track.style.transition = SNAP_TRANSITION;
+      translateX(track, targetX);
+      track.addEventListener("transitionend", finishTransition);
+      transitionTimer = setTimeout(finishTransition, 400);
+    };
+
+    const onTouchStart = (event: TouchEvent) => {
+      commitPendingSwipe();
+      scheduleTrackX.cancel();
+      startX = event.touches[0].clientX;
+      startY = event.touches[0].clientY;
+      currentX = startX;
+      velocity.start(startX);
+      tracking = true;
+      dragging = false;
+      direction = null;
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (!tracking) return;
+      const x = event.touches[0].clientX;
+      const y = event.touches[0].clientY;
+      const dx = x - startX;
+      const dy = y - startY;
+
+      direction ||= detectDirection(dx, dy, 10);
+      if (direction !== "horizontal") return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      dragging = true;
+      currentX = x;
+      velocity.update(x);
+      track.style.transition = "none";
+      scheduleTrackX(-width + dx);
+    };
+
+    const onTouchEnd = () => {
+      if (!tracking) return;
+      tracking = false;
+      scheduleTrackX.cancel();
+      if (!dragging || direction !== "horizontal") return;
+
+      const dx = currentX - startX;
+      const speed = velocity.velocity;
+      let swipeDirection: -1 | 0 | 1 = 0;
+      if (speed > FLING_THRESHOLD || dx > width * SWIPE_FRACTION) {
+        swipeDirection = -1;
+      } else if (speed < -FLING_THRESHOLD || dx < -width * SWIPE_FRACTION) {
+        swipeDirection = 1;
+      }
+
+      animateTo(-width + -swipeDirection * width, swipeDirection);
+    };
+
+    const onTouchCancel = () => {
+      tracking = false;
+      dragging = false;
+      scheduleTrackX.cancel();
+      animateTo(-width, 0);
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (!tracking && !animating) centerTrack();
+    });
+
+    centerTrack();
+    resizeObserver.observe(scroll);
+    scroll.addEventListener("touchstart", onTouchStart, { passive: true });
+    scroll.addEventListener("touchmove", onTouchMove, { passive: false });
+    scroll.addEventListener("touchend", onTouchEnd);
+    scroll.addEventListener("touchcancel", onTouchCancel);
+
+    onCleanup(() => {
+      clearTransition();
+      scheduleTrackX.cancel();
+      resizeObserver.disconnect();
+      scroll.removeEventListener("touchstart", onTouchStart);
+      scroll.removeEventListener("touchmove", onTouchMove);
+      scroll.removeEventListener("touchend", onTouchEnd);
+      scroll.removeEventListener("touchcancel", onTouchCancel);
+    });
+  });
+
+  return (
+    <div class="mc-agenda-scroll" ref={scrollRef}>
+      <div class="mc-agenda-track" ref={trackRef}>
+        <For each={panelDates()}>
+          {(date) => (
+            <AgendaPanel
+              date={date}
+              getEventsForDate={props.getEventsForDate}
+              onEventClick={props.onEventClick}
+            />
+          )}
+        </For>
+      </div>
     </div>
   );
 };

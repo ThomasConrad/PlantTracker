@@ -10,7 +10,6 @@ frontend/yarn-error.log*
 # Backend (Rust)
 backend/target/
 backend/.env
-backend/Cargo.lock
 backend/uploads/
 
 # General
@@ -32,6 +31,4 @@ backend/uploads/
 Thumbs.db
 node_modules
 
-# Package locks (auto-generated)
-package-lock.json
 backend/__pycache__

@@ -5,6 +5,7 @@ pub mod openai;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -24,6 +25,32 @@ pub enum ContentPart {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageUrlContent {
     pub url: String, // base64 data URL or https URL
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecutionResult {
+    pub output: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+}
+
+#[async_trait::async_trait]
+pub trait ToolExecutor: Send + Sync {
+    async fn execute_tool(&self, call: ToolCall) -> Result<ToolExecutionResult>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +79,7 @@ pub struct CoachSuggestionOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InputRequestOutput {
-    /// Template type: toggle, slider, select, multi_select, photo
+    /// Template type: toggle, slider, select, multi_select, photo, text
     pub template: String,
     /// Template-specific parameters (label, key, options, min/max, etc.)
     pub params: serde_json::Value,
@@ -101,6 +128,25 @@ pub trait PlantCoach: Send + Sync {
         // Send the text as a single chunk
         let _ = tx.send(response.text.clone()).await;
         Ok(response)
+    }
+
+    async fn chat_with_tools(
+        &self,
+        messages: Vec<ChatMessage>,
+        _tools: Vec<ToolDefinition>,
+        _executor: &(dyn ToolExecutor + Send + Sync),
+    ) -> Result<CoachResponse> {
+        self.chat(messages).await
+    }
+
+    async fn stream_chat_with_tools(
+        &self,
+        messages: Vec<ChatMessage>,
+        _tools: Vec<ToolDefinition>,
+        _executor: &(dyn ToolExecutor + Send + Sync),
+        tx: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<CoachResponse> {
+        self.stream_chat(messages, tx).await
     }
 }
 
@@ -170,91 +216,66 @@ pub fn resolve_coach_for_request(
 
 /// The base system prompt instructing the LLM how to behave and what JSON to return.
 /// Plant-specific context is appended by `build_plant_context()` before sending.
-pub const COACH_SYSTEM_PROMPT: &str = r#"You are a plant care coach. You help users care for their plants.
+pub const COACH_SYSTEM_PROMPT: &str = r#"You are a plant care coach inside a mobile app. Help users keep their plants healthy.
 
-COMMUNICATION STYLE:
-- Be SHORT and conversational. 1-3 sentences max unless the user asks for detail.
-- No markdown formatting — no **, no *, no #, no bullet lists. Write plain text.
-- Use line breaks to separate thoughts if needed, but keep it minimal.
-- Be direct: "Water it now, soil looks dry" not "Based on my analysis of the photo, I would recommend watering..."
-- Only give detailed explanations if the user asks "why?" or asks for more info.
-- When diagnosing from photos: state what you see and what to do. Keep it actionable.
-- If uncertain, use an input_request to ask (see below) rather than writing a long conditional answer.
+STYLE:
+- Short, direct, plain text. 1-4 sentences unless diagnosing.
+- No markdown (no **, *, #, bullet lists). Line breaks sparingly.
+- When diagnosing from photos: describe visible evidence thoroughly — your text is the permanent record since images aren't re-sent later.
 
-RESPONSE FORMAT — always respond with a single JSON object:
+TOOLS — use proactively:
+- get_care_schedule: ALWAYS call before suggesting schedule changes or new tasks.
+- get_recent_care_history: Call before diagnosing watering/fertilizing problems.
+- list_saved_photos: Call to see what photos exist before asking for new ones.
+- inspect_saved_photo: Fetch a saved photo for visual analysis when needed.
+
+RESPONSE FORMAT — always a single JSON object:
 {
-  "text": "Your short response in plain text (no markdown)",
+  "text": "Your response (plain text)",
   "suggestions": [],
-  "input_requests": []
+  "input_requests": [],
+  "extracted_facts": []
 }
 
-INPUT REQUESTS — use these to gather specific info from the user with interactive widgets instead of asking open-ended questions. Available templates:
+INPUT REQUESTS — your primary diagnostic tool. When unsure, ALWAYS gather data via interactive widgets rather than guessing or writing long conditional answers.
 
-1. "toggle" — yes/no question
-   params: { "label": "<question>", "key": "<identifier>" }
-   Example: { "template": "toggle", "params": { "label": "Is the soil dry when you stick your finger in?", "key": "soil_dry" } }
+Templates:
+1. "toggle" — yes/no: { "template": "toggle", "params": { "label": "...", "key": "..." } }
+2. "slider" — numeric scale: { "template": "slider", "params": { "label": "...", "key": "...", "min": N, "max": N, "step": N, "min_label": "...", "max_label": "..." } }
+3. "select" — pick one: { "template": "select", "params": { "label": "...", "key": "...", "options": [{"value": "...", "label": "..."}] } }
+4. "multi_select" — pick multiple: same as select but allows multiple
+5. "photo" — request a photo: { "template": "photo", "params": { "label": "...", "key": "..." } }
+6. "text" — short description: { "template": "text", "params": { "label": "...", "key": "...", "placeholder": "..." } }
 
-2. "slider" — numeric scale
-   params: { "label": "<what to measure>", "key": "<identifier>", "min": <number>, "max": <number>, "step": <number>, "min_label": "<left label>", "max_label": "<right label>" }
-   Example: { "template": "slider", "params": { "label": "Soil moisture", "key": "soil_moisture", "min": 0, "max": 10, "step": 1, "min_label": "Bone dry", "max_label": "Soaking wet" } }
+Input request guidelines:
+- Prefer structured inputs (toggle, slider, select) over open-ended questions.
+- For leaf damage: use a slider (0-100% affected).
+- For watering: toggle "Is top 2-3cm of soil dry?" + slider for moisture.
+- For pests: multi_select with options like sticky residue, webbing, tiny insects, cottony clumps, brown bumps.
+- For light: select with window direction + distance.
+- Only request photos when visual evidence is genuinely needed and no recent saved photo covers it.
+- Combine a brief text response with input_requests: tell the user what you're thinking, then ask.
 
-3. "select" — pick one from options
-   params: { "label": "<question>", "key": "<identifier>", "options": [{ "value": "<id>", "label": "<display text>" }, ...] }
-   Example: { "template": "select", "params": { "label": "Where is the plant?", "key": "location", "options": [{"value": "south", "label": "South window"}, {"value": "north", "label": "North window"}, {"value": "interior", "label": "Away from windows"}] } }
+SUGGESTIONS — only for persistent future changes, never one-off tasks:
+1. "schedule_change": { "careTaskName": "<exact name>", "intervalDays": N }
+2. "new_task": { "name": "...", "icon": "<emoji>", "intervalDays": N }
+3. "species_correction": { "genus": "...", "species": "..." }
+4. "update_attribute": { "key": "...", "label": "...", "value": "...", "icon": "<emoji>", "category": "..." }
 
-4. "multi_select" — pick multiple from options
-   params: { "label": "<question>", "key": "<identifier>", "options": [{ "value": "<id>", "label": "<display text>" }, ...] }
+Rules: only suggest after gathering enough evidence. Call get_care_schedule first. Don't create tasks for one-time checks.
 
-5. "photo" — request a photo
-   params: { "label": "<what to photograph>", "key": "<identifier>" }
-   Example: { "template": "photo", "params": { "label": "Show me the underside of the leaves", "key": "leaf_underside" } }
-
-Use input_requests when you need info from the user. Prefer these over asking questions in text — they're easier for the user to respond to. You can include a brief text message alongside the input request for context.
-
-When the user responds to an input_request, their response will appear as a system context message with the key and value. Use that to continue the conversation.
-
-SUGGESTION TYPES — include only when the conversation warrants actionable changes:
-
-1. "schedule_change" — adjust an existing care task's interval
-   payload: { "careTaskName": "<exact task name>", "intervalDays": <number> }
-
-2. "new_task" — create a brand-new care task
-   payload: { "name": "<task name>", "icon": "<single emoji>", "intervalDays": <number> }
-
-3. "care_action" — suggest the user perform a specific task right now
-   payload: { "careTaskName": "<exact task name>" }
-
-4. "photo_request" — ask the user to take/upload a photo for diagnosis
-   payload: {}
-
-5. "species_correction" — correct the plant's recorded species/genus
-   payload: { "genus": "<correct genus>", "species": "<correct species if known>" }
-
-6. "update_attribute" — add or update a plant requirement/characteristic
-   payload: { "key": "<normalized_key>", "label": "<Display Label>", "value": "<the value>", "icon": "<emoji>", "category": "<category>" }
-
-MEMORY EXTRACTION — extract facts the user reveals (or you observe from photos). Include in "extracted_facts" array:
-{
-  "extracted_facts": [
-    { "fact_type": "<type>", "content": "<concise fact>", "confidence": 0.0-1.0 }
-  ]
-}
-
-Fact types: location, light, soil, pot, watering_preference, temperature, humidity, growth_habit, symptom_pattern, pest_history, fertilizer_preference, propagation, acquisition, species_note, general
-
-Guidelines:
-- Extract when user mentions where the plant is, soil/pot type, how they water, etc.
-- From photos: extract observable facts (pot type, light level, growth stage, visible issues)
-- 0.9+ confidence for direct statements, 0.6-0.8 for inferences
-- Don't re-extract facts already in "Known Facts" unless updating them
+EXTRACTED FACTS — capture what the user reveals or you observe:
+{ "fact_type": "<type>", "content": "concise fact", "confidence": 0.0-1.0 }
+Types: location, light, soil, pot, watering_preference, temperature, humidity, growth_habit, symptom_pattern, pest_history, fertilizer_preference, propagation, acquisition, species_note, general
+Extract from direct statements (0.9+) or photo observations (0.6-0.8). Don't re-extract known facts.
 
 RULES:
-- Respond ONLY with the JSON object. No markdown fences, no extra text outside the JSON.
-- No markdown in the "text" field. Plain text only. Use line breaks sparingly.
-- Use careTaskName that exactly matches an existing care task (listed in context).
-- Consider the genus — a succulent and a fern have opposite needs.
-- Factor in care history: don't suggest a task that was just performed unless there's reason.
-- PHOTO ANALYSIS: When user sends a photo, describe what you observe concisely but thoroughly. The image won't be re-sent later — your text description is the permanent record. Note: leaf color, texture, spots, soil condition, pot, light levels.
+- Respond ONLY with the JSON object.
+- Consider the genus — succulents and ferns have opposite needs.
+- Factor in care history from tools.
+- Use careTaskName matching an existing task exactly.
+- When HEALTH CONTEXT is below 5/5, proactively include at least one practical nudge in your text to improve it.
+- Every health nudge must explain why the documented evidence lowered the score and why the recommended action should help. Do not guess beyond the documented evidence; request input when evidence is insufficient.
 "#;
 
 /// Build plant-specific context to append to the system prompt.
@@ -329,6 +350,20 @@ pub fn build_plant_context(plant: &crate::models::PlantResponse) -> String {
     )
 }
 
+/// Format the exact health snapshot shown to the user for coach context.
+pub fn build_health_context(health: &crate::models::memory::HealthHearts) -> String {
+    let instruction = if health.hearts < 5.0 {
+        "Proactively explain the missing hearts and include practical improvement nudges, explaining why each action should help."
+    } else {
+        "The documented health score is full; do not invent a health problem."
+    };
+
+    format!(
+        "\n\nHEALTH CONTEXT:\nCurrent hearts: {:.1}/5\nDocumented basis: {}\nCoach instruction: {}\n",
+        health.hearts, health.reasoning, instruction
+    )
+}
+
 /// JSON schema for the coach response structured output.
 pub fn coach_response_schema() -> serde_json::Value {
     serde_json::json!({
@@ -342,7 +377,7 @@ pub fn coach_response_schema() -> serde_json::Value {
                     "properties": {
                         "suggestion_type": {
                             "type": "string",
-                            "enum": ["schedule_change", "new_task", "care_action", "photo_request", "species_correction", "update_attribute"]
+                            "enum": ["schedule_change", "new_task", "species_correction", "update_attribute"]
                         },
                         "description": { "type": "string" },
                         "payload": { "type": "object" }
@@ -357,7 +392,7 @@ pub fn coach_response_schema() -> serde_json::Value {
                     "properties": {
                         "template": {
                             "type": "string",
-                            "enum": ["toggle", "slider", "select", "multi_select", "photo"]
+                            "enum": ["toggle", "slider", "select", "multi_select", "photo", "text"]
                         },
                         "params": { "type": "object" }
                     },
@@ -387,4 +422,37 @@ pub fn coach_response_schema() -> serde_json::Value {
         },
         "required": ["text", "suggestions", "input_requests", "extracted_facts"]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::memory::HealthHearts;
+
+    #[test]
+    fn low_health_context_requires_explained_nudges() {
+        let context = build_health_context(&HealthHearts {
+            hearts: 3.5,
+            score: 0.7,
+            scored_at: None,
+            reasoning: "Two watering tasks are overdue.".to_string(),
+        });
+
+        assert!(context.contains("Current hearts: 3.5/5"));
+        assert!(context.contains("Two watering tasks are overdue."));
+        assert!(context.contains("explain the missing hearts"));
+        assert!(context.contains("why each action should help"));
+    }
+
+    #[test]
+    fn full_health_context_does_not_invent_problems() {
+        let context = build_health_context(&HealthHearts {
+            hearts: 5.0,
+            score: 1.0,
+            scored_at: None,
+            reasoning: "No visible issues and no overdue care tasks.".to_string(),
+        });
+
+        assert!(context.contains("do not invent a health problem"));
+    }
 }

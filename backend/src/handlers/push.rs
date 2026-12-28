@@ -71,7 +71,7 @@ pub struct SubscribeResponse {
 async fn get_vapid_public_key(
     State(_app_state): State<AppState>,
 ) -> Result<Json<VapidKeyResponse>> {
-    let config = push::PushConfig::from_env().ok_or(AppError::External {
+    let config = push::PushConfig::from_env().ok_or(AppError::Unavailable {
         message: "Push notifications are not configured on this server".to_string(),
     })?;
 
@@ -159,7 +159,7 @@ async fn test_push(
     AuthenticatedUser(user): AuthenticatedUser,
     State(app_state): State<AppState>,
 ) -> Result<Json<TestPushResponse>> {
-    let config = push::PushConfig::from_env().ok_or(AppError::External {
+    let config = push::PushConfig::from_env().ok_or(AppError::Unavailable {
         message: "Push notifications are not configured on this server".to_string(),
     })?;
 

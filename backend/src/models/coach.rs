@@ -61,7 +61,7 @@ pub struct CoachMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InputRequest {
-    /// Widget template type: toggle, slider, select, multi_select, photo
+    /// Widget template type: toggle, slider, select, multi_select, photo, text
     pub template: String,
     /// Template-specific parameters
     pub params: serde_json::Value,

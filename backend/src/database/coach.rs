@@ -184,6 +184,55 @@ pub async fn insert_suggestion(
     Ok(row)
 }
 
+/// Delete a message and all messages after it in a conversation.
+/// Also deletes any suggestions linked to those messages.
+/// Returns the number of messages deleted.
+pub async fn delete_messages_from(
+    pool: &DatabasePool,
+    conversation_id: &str,
+    message_id: &str,
+) -> Result<u64> {
+    // Get the created_at of the target message to delete it and everything after
+    let target: Option<CoachMessageRow> = sqlx::query_as(
+        "SELECT id, conversation_id, role, content, image_url, input_requests, created_at
+         FROM coach_messages
+         WHERE id = ? AND conversation_id = ?",
+    )
+    .bind(message_id)
+    .bind(conversation_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(target) = target else {
+        return Ok(0);
+    };
+
+    // Delete suggestions for affected messages
+    sqlx::query(
+        "DELETE FROM coach_suggestions
+         WHERE message_id IN (
+             SELECT id FROM coach_messages
+             WHERE conversation_id = ? AND created_at >= ?
+         )",
+    )
+    .bind(conversation_id)
+    .bind(&target.created_at)
+    .execute(pool)
+    .await?;
+
+    // Delete the target message and all after it
+    let result = sqlx::query(
+        "DELETE FROM coach_messages
+         WHERE conversation_id = ? AND created_at >= ?",
+    )
+    .bind(conversation_id)
+    .bind(&target.created_at)
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected())
+}
+
 /// Update suggestion status (accept or dismiss)
 pub async fn update_suggestion_status(
     pool: &DatabasePool,

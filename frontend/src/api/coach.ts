@@ -27,8 +27,8 @@ export interface CoachSuggestion {
 }
 
 export interface InputRequest {
-  template: "toggle" | "slider" | "select" | "multi_select" | "photo";
-  params: ToggleParams | SliderParams | SelectParams | PhotoParams;
+  template: "toggle" | "slider" | "select" | "multi_select" | "photo" | "text";
+  params: ToggleParams | SliderParams | SelectParams | PhotoParams | TextParams;
 }
 
 export interface ToggleParams {
@@ -57,6 +57,12 @@ export interface PhotoParams {
   key: string;
 }
 
+export interface TextParams {
+  label: string;
+  key: string;
+  placeholder?: string;
+}
+
 export interface CoachMessagesResponse {
   conversationId: string;
   messages: CoachMessage[];
@@ -71,7 +77,8 @@ export interface PendingSuggestion {
     | "new_task"
     | "care_action"
     | "photo_request"
-    | "species_correction";
+    | "species_correction"
+    | "update_attribute";
   description: string;
   payload: Record<string, unknown>;
   createdAt: string;
@@ -284,6 +291,17 @@ export const coachApi = {
   ): Promise<PendingSuggestionsResponse> => {
     return apiClient.request<PendingSuggestionsResponse>(
       `/coach/plants/${plantId}/suggestions`,
+    );
+  },
+
+  /** Rewind conversation: delete a message and everything after it */
+  rewindToMessage: async (
+    plantId: string,
+    messageId: string,
+  ): Promise<CoachMessagesResponse> => {
+    return apiClient.request<CoachMessagesResponse>(
+      `/coach/plants/${plantId}/messages/${messageId}/rewind`,
+      { method: "POST" },
     );
   },
 };

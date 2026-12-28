@@ -10,6 +10,7 @@ import { plantsStore } from "@/stores/plants";
 import type { Plant } from "@/types";
 import type { components } from "@/types/api-generated";
 import { formatDate } from "@/utils/date";
+import { getActivityTitle } from "@/utils/activityPresentation";
 import { EventDetailModal } from "./EventDetailModal";
 
 type TrackingEntry = components["schemas"]["TrackingEntry"];
@@ -213,21 +214,6 @@ export const ActivityListView: Component<ActivityListViewProps> = (props) => {
             </svg>
           </div>
         );
-    }
-  };
-
-  const getActivityTypeLabel = (type: string) => {
-    switch (type) {
-      case "care":
-        return "Care";
-      case "measurement":
-        return "Measurement";
-      case "note":
-        return "Note";
-      case "photo":
-        return "Photo";
-      default:
-        return type;
     }
   };
 
@@ -476,9 +462,7 @@ export const ActivityListView: Component<ActivityListViewProps> = (props) => {
                         }
                       >
                         <h3 class="font-medium text-gray-900 text-sm">
-                          {getActivityTypeLabel(
-                            deriveEntryType(activity.entry),
-                          )}
+                          {getActivityTitle(activity.entry, activity.plant)}
                         </h3>
                         <span
                           class={`text-gray-500 ${isMobile() ? "text-xs" : "text-sm"}`}

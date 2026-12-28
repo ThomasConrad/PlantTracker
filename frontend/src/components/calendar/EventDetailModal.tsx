@@ -2,6 +2,10 @@ import { Component, Show, For } from "solid-js";
 import type { Plant } from "@/types";
 import type { components } from "@/types/api-generated";
 import { formatDate } from "@/utils/date";
+import {
+  getActivityTitle,
+  getCareTasksForEntry,
+} from "@/utils/activityPresentation";
 
 type TrackingEntry = components["schemas"]["TrackingEntry"];
 
@@ -22,21 +26,6 @@ interface EventDetailModalProps {
 }
 
 export const EventDetailModal: Component<EventDetailModalProps> = (props) => {
-  const getActivityTypeLabel = (type: string) => {
-    switch (type) {
-      case "care":
-        return "Care";
-      case "measurement":
-        return "Measurement";
-      case "note":
-        return "Note";
-      case "photo":
-        return "Photo";
-      default:
-        return type;
-    }
-  };
-
   const getActivityIcon = (type: string) => {
     switch (type) {
       case "care":
@@ -178,7 +167,7 @@ export const EventDetailModal: Component<EventDetailModalProps> = (props) => {
               <div class="flex-1">
                 <div class="mb-3">
                   <h3 class="text-lg font-medium text-gray-900 mb-1">
-                    {getActivityTypeLabel(deriveEntryType(props.entry))}
+                    {getActivityTitle(props.entry, props.plant)}
                   </h3>
                   <p class="text-sm text-gray-600">
                     <span class="font-medium text-blue-600">
@@ -193,6 +182,34 @@ export const EventDetailModal: Component<EventDetailModalProps> = (props) => {
                   </p>
                 </div>
 
+                <Show when={getCareTasksForEntry(props.entry, props.plant).length}>
+                  <div class="mb-4">
+                    <h4 class="text-sm font-medium text-gray-700 mb-2">
+                      Care completed
+                    </h4>
+                    <div class="space-y-2">
+                      <For each={getCareTasksForEntry(props.entry, props.plant)}>
+                        {(task) => (
+                          <div class="flex items-start gap-2 rounded-md bg-blue-50 px-3 py-2 text-sm text-blue-900">
+                            <span>{task.icon || "✅"}</span>
+                            <div>
+                              <p class="font-medium">{task.name}</p>
+                              <Show when={task.amount && task.unit}>
+                                <p class="text-xs text-blue-700">
+                                  {task.amount} {task.unit}
+                                </p>
+                              </Show>
+                              <Show when={task.notes}>
+                                <p class="text-xs text-blue-700">{task.notes}</p>
+                              </Show>
+                            </div>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                </Show>
+
                 <Show when={props.entry.notes}>
                   <div class="mb-4">
                     <h4 class="text-sm font-medium text-gray-700 mb-2">
@@ -206,17 +223,22 @@ export const EventDetailModal: Component<EventDetailModalProps> = (props) => {
 
                 <Show
                   when={
-                    deriveEntryType(props.entry) === "measurement" &&
                     props.entry.measurements?.length
                   }
                 >
                   <div class="mb-4">
                     <h4 class="text-sm font-medium text-gray-700 mb-2">
-                      Measurement Value
+                      Measurements
                     </h4>
-                    <p class="text-sm text-gray-600 bg-gray-50 p-3 rounded-md">
-                      {JSON.stringify(props.entry.measurements![0].value)}
-                    </p>
+                    <div class="space-y-2">
+                      <For each={props.entry.measurements}>
+                        {(measurement) => (
+                          <p class="text-sm text-gray-600 bg-purple-50 p-3 rounded-md">
+                            {JSON.stringify(measurement.value)}
+                          </p>
+                        )}
+                      </For>
+                    </div>
                   </div>
                 </Show>
 

@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 use web_push::{
-    ContentEncoding, IsahcWebPushClient, SubscriptionInfo, VapidSignatureBuilder, WebPushClient,
+    ContentEncoding, HyperWebPushClient, SubscriptionInfo, VapidSignatureBuilder, WebPushClient,
     WebPushMessageBuilder,
 };
 
@@ -86,13 +86,7 @@ pub async fn send_push_to_user(
         }
     };
 
-    let client = match IsahcWebPushClient::new() {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Failed to create push client: {}", e);
-            return 0;
-        }
-    };
+    let client = HyperWebPushClient::new();
 
     let mut successes = 0u32;
 
@@ -188,7 +182,7 @@ async fn check_push_preference(
 /// Send a push notification to a single subscription
 async fn send_single_push(
     config: &PushConfig,
-    client: &IsahcWebPushClient,
+    client: &HyperWebPushClient,
     sub: &PushSubscriptionRow,
     payload_json: &str,
 ) -> Result<(), String> {

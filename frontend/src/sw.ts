@@ -37,7 +37,7 @@ registerRoute(
 // Cache plant photos with cache-first (they don't change)
 registerRoute(
   ({ url }) =>
-    /\/api\/photos\/.*\/(file|thumbnail)/.test(url.pathname),
+    /\/api\/v1\/plants\/[^/]+\/photos\/[^/]+$/.test(url.pathname),
   new CacheFirst({
     cacheName: "photo-cache",
     plugins: [

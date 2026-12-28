@@ -1826,29 +1826,23 @@ class TestCoachSuggestions:
         task_names = [t["name"] for t in tasks_resp.json()["tasks"]]
         assert "Misting" in task_names
 
-    def test_accept_care_action_logs_entry(self, client, test_users):
-        """Accepting a care_action suggestion logs the care task"""
+    def test_one_off_care_action_is_not_a_suggestion(self, client, test_users):
+        """One-off actions are not stored as suggestions and log no care"""
         plant = self._setup(client, test_users)
         task_id = next(t["id"] for t in plant["careTasks"] if t["name"] == "Water")
 
-        # Verify lastPerformed is initially None
-        task_resp = client.request("GET", f"/plants/{plant['id']}/care-tasks/{task_id}")
-        assert task_resp.json()["lastPerformed"] is None
-
-        # Get a care_action suggestion
         response = client.request("POST", f"/coach/plants/{plant['id']}/messages", json={
             "content": "My plant needs action now, it's wilting"
         })
-        suggestions = response.json()["message"]["suggestions"]
-        action = next(s for s in suggestions if s["suggestionType"] == "care_action")
+        assert response.status_code == 201
+        assert response.json()["message"]["suggestions"] == []
 
-        # Accept it
-        accept_resp = client.request("POST", f"/coach/suggestions/{action['id']}/accept")
-        assert accept_resp.status_code == 200
+        pending = client.request("GET", f"/coach/plants/{plant['id']}/suggestions")
+        assert pending.status_code == 200
+        assert "care_action" not in pending.text
 
-        # Verify Water task lastPerformed is now set
         task_resp = client.request("GET", f"/plants/{plant['id']}/care-tasks/{task_id}")
-        assert task_resp.json()["lastPerformed"] is not None
+        assert task_resp.json()["lastPerformed"] is None
 
     def test_dismiss_suggestion(self, client, test_users):
         """Dismissing a suggestion marks it as dismissed without applying"""
@@ -1889,50 +1883,21 @@ class TestCoachSuggestions:
         assert "user" in roles
         assert "assistant" in roles
 
-    def test_photo_request_suggestion(self, client, test_users):
-        """Mock returns photo_request when 'photo' keyword used"""
+    def test_photo_request_is_an_input_request(self, client, test_users):
+        """A request for a photo is an input widget, not an accept/dismiss card"""
         plant = self._setup(client, test_users)
 
         response = client.request("POST", f"/coach/plants/{plant['id']}/messages", json={
             "content": "Can you tell from a photo what's wrong?"
         })
         assert response.status_code == 201
-        suggestions = response.json()["message"]["suggestions"]
-        photo = next(s for s in suggestions if s["suggestionType"] == "photo_request")
-        assert photo["payload"] == {}
+        message = response.json()["message"]
+        assert message["suggestions"] == []
+        assert [r["template"] for r in message["inputRequests"]] == ["photo"]
 
-    def test_accept_photo_request_creates_check_in_task(self, client, test_users):
-        """Accepting a photo_request creates a 'Photo check-in' care task"""
-        plant = self._setup(client, test_users)
-
-        # Get a photo_request suggestion
-        response = client.request("POST", f"/coach/plants/{plant['id']}/messages", json={
-            "content": "Can you tell from a photo what's wrong?"
-        })
-        suggestions = response.json()["message"]["suggestions"]
-        photo_s = next(s for s in suggestions if s["suggestionType"] == "photo_request")
-
-        # Accept it
-        accept_resp = client.request("POST", f"/coach/suggestions/{photo_s['id']}/accept")
-        assert accept_resp.status_code == 200
-
-        # Verify a "Photo check-in" task was created
-        tasks_resp = client.request("GET", f"/plants/{plant['id']}/care-tasks")
-        assert tasks_resp.status_code == 200
-        task_names = [t["name"] for t in tasks_resp.json()["tasks"]]
-        assert "Photo check-in" in task_names
-
-        # Accepting again should NOT create a duplicate
-        response2 = client.request("POST", f"/coach/plants/{plant['id']}/messages", json={
-            "content": "Show me another photo request"
-        })
-        suggestions2 = response2.json()["message"]["suggestions"]
-        photo_s2 = next(s for s in suggestions2 if s["suggestionType"] == "photo_request")
-        client.request("POST", f"/coach/suggestions/{photo_s2['id']}/accept")
-
-        tasks_resp2 = client.request("GET", f"/plants/{plant['id']}/care-tasks")
-        photo_tasks = [t for t in tasks_resp2.json()["tasks"] if "photo" in t["name"].lower()]
-        assert len(photo_tasks) == 1  # No duplicate
+        # The widget survives a reload of the conversation
+        history = client.request("GET", f"/coach/plants/{plant['id']}/messages")
+        assert history.json()["messages"][-1]["inputRequests"] == message["inputRequests"]
 
 
 @pytest.mark.coach
@@ -2264,6 +2229,39 @@ class TestPlantMemory:
         # plant2 should have no memories
         resp = client.request("GET", f"/coach/plants/{plant2['id']}/memories")
         assert resp.json()["memories"] == []
+
+
+@pytest.mark.plants
+class TestPlantAttributes:
+    """Test the plant attribute endpoints"""
+
+    def test_attribute_crud(self, client, test_users):
+        client.request("POST", "/auth/register", json=test_users["user1"])
+        client.request("POST", "/auth/login", json={
+            "email": test_users["user1"]["email"],
+            "password": test_users["user1"]["password"],
+        })
+        plant = client.request("POST", "/plants", json={
+            "name": "Fern", "genus": "Nephrolepis", "careTasks": []
+        }).json()
+        url = f"/plants/{plant['id']}/attributes"
+
+        listed = client.request("GET", url)
+        assert listed.status_code == 200
+        assert listed.json()["attributes"] == []
+
+        created = client.request("POST", url, json={
+            "key": "light", "label": "Light", "value": "Indirect"
+        })
+        assert created.status_code == 201
+        attribute_url = f"{url}/{created.json()['id']}"
+
+        updated = client.request("PUT", attribute_url, json={"value": "Shade"})
+        assert updated.status_code == 200
+        assert client.request("GET", url).json()["attributes"][0]["value"] == "Shade"
+
+        assert client.request("DELETE", attribute_url).status_code == 204
+        assert client.request("GET", url).json()["attributes"] == []
 
 
 class TestPushNotifications:

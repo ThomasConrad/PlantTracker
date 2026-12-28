@@ -2786,6 +2786,13 @@
             "type": "string",
             "nullable": true
           },
+          "inputRequests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InputRequest"
+            },
+            "description": "Interactive input widgets attached to this message (only on assistant messages)"
+          },
           "role": {
             "type": "string"
           },
@@ -3386,7 +3393,8 @@
         "description": "Number of hearts (0–5, supports halves like 3.5)",
         "required": [
           "hearts",
-          "score"
+          "score",
+          "reasoning"
         ],
         "properties": {
           "hearts": {
@@ -3396,8 +3404,7 @@
           },
           "reasoning": {
             "type": "string",
-            "description": "AI-generated explanation of health status",
-            "nullable": true
+            "description": "Documented explanation of the evidence and calculation behind this score"
           },
           "score": {
             "type": "number",
@@ -3449,6 +3456,22 @@
               "$ref": "#/components/schemas/PlantCandidate"
             },
             "description": "List of candidate species, sorted by confidence (highest first)"
+          }
+        }
+      },
+      "InputRequest": {
+        "type": "object",
+        "required": [
+          "template",
+          "params"
+        ],
+        "properties": {
+          "params": {
+            "description": "Template-specific parameters"
+          },
+          "template": {
+            "type": "string",
+            "description": "Widget template type: toggle, slider, select, multi_select, photo, text"
           }
         }
       },

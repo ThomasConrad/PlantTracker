@@ -346,12 +346,12 @@ async fn get_profile_picture(
     let picture = db_users::get_user_profile_picture(&app_state.pool, &user.id).await?;
 
     let Some((data, content_type)) = picture else {
-        return Ok(Response::builder()
+        return Response::builder()
             .status(StatusCode::NO_CONTENT)
             .body(Body::empty())
             .map_err(|_| AppError::Internal {
                 message: "Failed to build response".to_string(),
-            })?);
+            });
     };
 
     let response = Response::builder()
